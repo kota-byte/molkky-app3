@@ -1861,6 +1861,16 @@ def render_theme_css():
         .stApp {
             background: #FFE4B5;
         }
+        /* Streamlit標準の「実行中」ステータス表示は、常に画面の固定位置に
+           出す（レイアウトの通常の流れに影響しないようにする）。5秒おきの
+           バックグラウンド更新や、時間のかかるAIシミュレーション実行中に、
+           万一この表示が本文を押し下げる位置に出てしまう余地を無くすため */
+        .stStatusWidget {
+            position: fixed !important;
+            top: 0.5rem !important;
+            right: 0.5rem !important;
+            z-index: 9999 !important;
+        }
         div.stButton > button {
             border-radius: 14px !important;
             font-weight: 700 !important;
