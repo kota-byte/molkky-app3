@@ -2389,12 +2389,14 @@ elif page == "🎯 投擲データ記録":
             ps['my_score_game'] += target_no
             ps['my_miss_game'] = 0
             if ps['my_score_game'] == 50:
+                if exp['recording']:
+                    # 得点をリセットする前（＝ちょうど50になった瞬間）に記録しないと
+                    # match_logsの「自分の最終得点」が0になってしまう
+                    _log_match_end("勝ち")
                 ps['my_total_score'] += 50
                 ps['my_score_game'] = 0
                 ps['my_miss_game'] = 0
                 ps['game_message'] = "🎉 50点ちょうど！このゲームクリア！次のゲームへ"
-                if exp['recording']:
-                    _log_match_end("勝ち")
             elif ps['my_score_game'] > 50:
                 ps['my_score_game'] = 25
                 if exp['recording']:
@@ -2404,12 +2406,12 @@ elif page == "🎯 投擲データ記録":
                 ps['my_score_game'] += hit_no
                 ps['my_miss_game'] = 0
                 if ps['my_score_game'] == 50:
+                    if exp['recording']:
+                        _log_match_end("勝ち")
                     ps['my_total_score'] += 50
                     ps['my_score_game'] = 0
                     ps['my_miss_game'] = 0
                     ps['game_message'] = "🎉 50点ちょうど！このゲームクリア！次のゲームへ"
-                    if exp['recording']:
-                        _log_match_end("勝ち")
                 elif ps['my_score_game'] > 50:
                     ps['my_score_game'] = 25
                     if exp['recording']:
@@ -2419,12 +2421,12 @@ elif page == "🎯 投擲データ記録":
                 ps['my_score_game'] += gasha_count
                 ps['my_miss_game'] = 0
                 if ps['my_score_game'] == 50:
+                    if exp['recording']:
+                        _log_match_end("勝ち")
                     ps['my_total_score'] += 50
                     ps['my_score_game'] = 0
                     ps['my_miss_game'] = 0
                     ps['game_message'] = "🎉 50点ちょうど！このゲームクリア！次のゲームへ"
-                    if exp['recording']:
-                        _log_match_end("勝ち")
                 elif ps['my_score_game'] > 50:
                     ps['my_score_game'] = 25
                     if exp['recording']:
