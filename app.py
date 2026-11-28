@@ -1485,6 +1485,11 @@ with st.container(key="menu_switch_row"):
         key="nav_radio",
     )
 st.session_state['_page'] = page
+# ここはフラグメント単体の再実行では通らない（通常のフルスクリプト実行の
+# 時だけ）ので、「前回フルで描画したページ」として使える。ページ切り替え
+# 直後かどうかを_poll_skittle_layout_from_camera()から判定するのに使う
+_just_navigated = page != st.session_state.get('_last_full_page')
+st.session_state['_last_full_page'] = page
 
 @st.dialog("試合結果を記録")
 def _match_end_dialog():
@@ -1820,6 +1825,13 @@ def _poll_skittle_layout_from_camera():
     # canvas_versionを進めてcanvas_keyを変える。これをしないと画面2のst_canvasが
     # 古いキーのまま＝古い内部状態を表示し続けてしまう
     st.session_state['canvas_version'] = st.session_state.get('canvas_version', 0) + 1
+    if _just_navigated:
+        # 他の画面から今まさに画面2・3へ切り替わった直後のフルスクリプト
+        # 実行の中でここに来た場合、st.rerun()で全体をもう一周させなくても、
+        # この後に続くページ本体の描画がこのスクリプト実行内でそのまま
+        # 新しいcanvas_versionを拾って描画される。ここで強制rerunすると
+        # 無駄にもう1回フル実行が走り、画面1→2の遷移が体感で遅くなっていた
+        return
     st.rerun()
 
 _poll_skittle_layout_from_camera()
