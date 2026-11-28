@@ -2017,6 +2017,10 @@ elif page == "🎯 投擲データ記録":
                盤面らしいコンパクトな正方形グリッドに収まる幅で固定し中央寄せする */
             max-width: 280px !important;
             margin: 0 auto !important;
+            /* このコンテナ自体（3行を縦に並べるstVerticalBlock）にも
+               Streamlit既定の行間ギャップ（16px）が付いており、横方向の
+               隙間だけ消しても行と行の間にこれが隙間として残っていた */
+            gap: 0px !important;
         }
         .st-key-obstacle_grid .stElementContainer {
             /* StreamlitがこのdivにインラインでW: fit-contentを当てているため、
@@ -2037,6 +2041,10 @@ elif page == "🎯 投擲データ記録":
                margin）だとSafariで継ぎ目が隙間として見えてしまったため、
                普通に枠線を引いて隣とくっつける方式に変更した */
             border: 1px solid rgba(49, 51, 63, 0.2) !important;
+            /* ボタン全体にデフォルトで付いている下向きのbox-shadowが、
+               行と行の間を隙間なく詰めたことで隣の行との境目にはみ出し、
+               薄い線のように見えてしまっていたため、このグリッドだけ消す */
+            box-shadow: none !important;
         }
         .st-key-reset_btn_row div.stButton > button {
             width: 100% !important;
