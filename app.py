@@ -1774,6 +1774,14 @@ def _poll_skittle_layout_from_camera():
     という状態）を無くしている。
     盤面共有相手がいない（ソロ）場合は、今まで通り自分の「記録を保存する」
     が唯一の反映タイミングになる（ここでは保留するだけで反映しない）。"""
+    # このフラグメントは何も変化が無い時は見た目の要素を一切出さない
+    # （ログだけの処理）が、要素を何も出さないフラグメントをStreamlitが
+    # 「まだ描画中」とみなし、5秒おきの再実行のたびに一瞬だけ高さ十数pxの
+    # スケルトン（読み込み中）プレースホルダーを挟んでしまい、その分だけ
+    # ページ全体のスクロール位置がガタつく不具合があった。st.empty()で
+    # 常に「空である」ことを明示しておくと、このスケルトン表示を出さなく
+    # なり、ガタつきが解消される
+    st.empty()
     _coords, _updated_at = _load_skittle_layout_from_db(_skittle_identity())
     if _updated_at is not None and _updated_at != st.session_state.get('skittle_layout_last_seen'):
         st.session_state.skittle_layout_last_seen = _updated_at
