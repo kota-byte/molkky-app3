@@ -89,6 +89,11 @@ def init_db():
                       opp_score_prev INTEGER,
                       miss_loss BOOLEAN,
                       updated_at TIMESTAMPTZ DEFAULT now())'''))
+        s.execute(text('''CREATE TABLE IF NOT EXISTS match_win_events
+                     (target_player TEXT PRIMARY KEY,
+                      winner_name TEXT,
+                      winner_final_score INTEGER,
+                      created_at TIMESTAMPTZ DEFAULT now())'''))
         obstacle_cols = ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw']
         for col in obstacle_cols:
             s.execute(text(f"ALTER TABLE throw_logs ADD COLUMN IF NOT EXISTS {col} INTEGER DEFAULT 0"))
@@ -1173,6 +1178,36 @@ def _load_partner_score(partner_name):
         return None
     return int(result.iloc[0]["score"]), int(result.iloc[0]["miss"])
 
+def _notify_partner_of_win(partner_name, winner_name, winner_final_score):
+    """自分がちょうど50点に到達して勝った瞬間、記録中の相手にもそれを伝える
+    ためのイベントをDBに置く。相手側はこれを_poll_skittle_layout_from_camera()
+    で検知し、相手自身のmatch_logsにも自動で「負け」を記録する。勝った側の
+    得点はこの時点で渡しておかないと、相手がイベントを検知する頃には勝った側の
+    得点がすでに0にリセットされてしまっている"""
+    with db_conn.session as s:
+        s.execute(
+            text('''INSERT INTO match_win_events (target_player, winner_name, winner_final_score, created_at)
+                    VALUES (:target, :winner, :score, now())
+                    ON CONFLICT (target_player) DO UPDATE SET
+                        winner_name = :winner, winner_final_score = :score, created_at = now()'''),
+            {"target": partner_name, "winner": winner_name, "score": winner_final_score}
+        )
+        s.commit()
+
+def _consume_win_event(player_name):
+    """自分宛てに「相手が勝った」イベントが無いか確認し、あれば取り出して
+    消費する（読んだら即削除し、同じイベントを二重処理しないようにする）。
+    無ければNone"""
+    with db_conn.session as s:
+        result = s.execute(
+            text('''DELETE FROM match_win_events WHERE target_player = :name
+                    RETURNING winner_name, winner_final_score'''),
+            {"name": player_name}
+        )
+        row = result.fetchone()
+        s.commit()
+    return (row[0], row[1]) if row is not None else None
+
 def _score_card_html(name, score, miss, icon="👤", dashed=False, placeholder=False, active=None):
     """得点カードのHTML（ユーザー名／大きな得点／連続ミスを表す3つの丸）を組み立てる。
     dashedは共有相手カードであることを示す破線枠、placeholderは相手未設定時の表示。
@@ -1429,13 +1464,22 @@ def _reset_match_counters():
     exp["miss_loss"] = False
     st.session_state.pending_throw_snapshot = {}
 
-def _log_match_end(result):
+def _log_match_end(result, notify_partner=False, opp_final_score=None):
+    """試合の結果をmatch_logsに記録する。result=="勝ち"かつnotify_partner=True
+    （＝ちょうど50点に到達した自動判定の勝利）の場合は、記録中の相手にも
+    勝利イベントを通知し、相手側のポーリングで相手自身の「負け」も自動で
+    記録されるようにする。opp_final_scoreは、相手の勝利イベントを受けて
+    自分の「負け」を記録する側から呼ばれる時に使う：この時点で相手の得点を
+    DBから読み直すと、相手はすでに自分の得点を0にリセットした後なので、
+    イベント発生時に渡された確定値をそのまま使う必要がある"""
     exp = st.session_state.experiment
     # リセットする前（＝この試合が終わった瞬間）の得点を記録する。勝ちの場合は
     # 自分の最終得点は定義上ちょうど50になる
     ps = get_player_state()
     _partner = st.session_state.get('board_share_partner')
-    if _partner:
+    if opp_final_score is not None:
+        _opp_final_score = opp_final_score
+    elif _partner:
         _partner_live = _load_partner_score(_partner)
         _opp_final_score = _partner_live[0] if _partner_live else 0
     else:
@@ -1453,6 +1497,8 @@ def _log_match_end(result):
         "自分の最終得点": ps['my_score_game'],
         "相手の最終得点": _opp_final_score,
     })
+    if notify_partner and _partner:
+        _notify_partner_of_win(_partner, st.session_state.current_player, ps['my_score_game'])
     _reset_match_counters()
     _reset_current_game()
 
@@ -1782,6 +1828,26 @@ def _poll_skittle_layout_from_camera():
     # 常に「空である」ことを明示しておくと、このスケルトン表示を出さなく
     # なり、ガタつきが解消される
     st.empty()
+
+    # 共有相手がちょうど50点に達して自動的に勝利・試合終了した場合、こちら側にも
+    # それを伝えるイベントが無いか確認する。あれば（記録中なら）自分の
+    # match_logsにも自動で「負け」を記録し、次の試合へ進める。これが無いと、
+    # 勝った側だけmatch_logsに記録が残り、負けた側は手動で「試合終了」
+    # ダイアログを操作しない限り記録が残らなかった
+    _win_event = _consume_win_event(st.session_state.current_player)
+    if _win_event is not None:
+        _winner_name, _winner_final_score = _win_event
+        _exp_for_loss = st.session_state.get('experiment')
+        if _exp_for_loss and _exp_for_loss.get('recording'):
+            _log_match_end("負け", opp_final_score=_winner_final_score)
+        if page != "🎯 投擲データ記録":
+            # 投擲データ記録画面では、他の操作中にst.rerun()が割り込むと
+            # 二重記録等の実害があり得るため強制rerunしない（_apply_pending_camera_coords
+            # 周りの既存の配慮と同じ理由）。match_logsへの記録自体はこの時点で
+            # 既に完了しているので、見た目への反映が自分の次の操作まで
+            # 遅れるだけで実害はない
+            st.rerun()
+
     _coords, _updated_at = _load_skittle_layout_from_db(_skittle_identity())
     if _updated_at is not None and _updated_at != st.session_state.get('skittle_layout_last_seen'):
         st.session_state.skittle_layout_last_seen = _updated_at
@@ -2392,7 +2458,7 @@ elif page == "🎯 投擲データ記録":
                 if exp['recording']:
                     # 得点をリセットする前（＝ちょうど50になった瞬間）に記録しないと
                     # match_logsの「自分の最終得点」が0になってしまう
-                    _log_match_end("勝ち")
+                    _log_match_end("勝ち", notify_partner=True)
                 ps['my_total_score'] += 50
                 ps['my_score_game'] = 0
                 ps['my_miss_game'] = 0
@@ -2407,7 +2473,7 @@ elif page == "🎯 投擲データ記録":
                 ps['my_miss_game'] = 0
                 if ps['my_score_game'] == 50:
                     if exp['recording']:
-                        _log_match_end("勝ち")
+                        _log_match_end("勝ち", notify_partner=True)
                     ps['my_total_score'] += 50
                     ps['my_score_game'] = 0
                     ps['my_miss_game'] = 0
@@ -2422,7 +2488,7 @@ elif page == "🎯 投擲データ記録":
                 ps['my_miss_game'] = 0
                 if ps['my_score_game'] == 50:
                     if exp['recording']:
-                        _log_match_end("勝ち")
+                        _log_match_end("勝ち", notify_partner=True)
                     ps['my_total_score'] += 50
                     ps['my_score_game'] = 0
                     ps['my_miss_game'] = 0
