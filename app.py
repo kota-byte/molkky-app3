@@ -10,6 +10,29 @@ from streamlit_drawable_canvas import st_canvas
 import streamlit.components.v1 as components
 import gspread
 from google.oauth2.service_account import Credentials
+from PIL import Image, ImageDraw, ImageFont
+import streamlit.elements.image as _st_image
+
+# streamlit-drawable-canvasのbackground_image機能は、st.elements.imageの
+# image_to_url()（古いバージョンのStreamlit内部API、シグネチャは
+# (image, width, clamp, channels, output_format, image_id)）を呼んでPIL画像を
+# URLに変換しているが、現在のStreamlitではこの関数自体が削除されており、呼ぶと
+# AttributeErrorになってしまう（全スキットル位置再現マップの背景画像化で発覚）。
+# 単純にdata URL（base64埋め込み）を返す互換実装は一見動きそうだが、
+# streamlit-drawable-canvasのフロントエンド側がbackgroundImageURLを「常に
+# 相対パス」という前提でstreamlitUrlのoriginを先頭に文字列結合してしまうため
+# （例: "http://localhost:8502" + "data:image/png;base64,..."）、data URLだと
+# 結合後に壊れたURLになり画像が読み込まれない。そのため、今のStreamlitが
+# 実際に使っている本来の仕組み（MediaFileManagerに登録して本物の相対URLを
+# もらう）を直接呼ぶ互換実装にする
+if not hasattr(_st_image, "image_to_url"):
+    def _compat_image_to_url(image, width, clamp, channels, output_format, image_id):
+        import io
+        from streamlit import runtime
+        buf = io.BytesIO()
+        image.convert("RGB").save(buf, format="PNG")
+        return runtime.get_instance().media_file_mgr.add(buf.getvalue(), "image/png", image_id)
+    _st_image.image_to_url = _compat_image_to_url
 
 _JST = timezone(timedelta(hours=9))
 
@@ -1502,6 +1525,56 @@ def _log_match_end(result, notify_partner=False, opp_final_score=None):
     _reset_match_counters()
     _reset_current_game()
 
+@st.cache_resource
+def _build_court_map_background(canvas_width, canvas_height, court_width, court_height,
+                                  court_start_x, center_x, scale_unit):
+    """AI戦術提示シミュレーターの「全スキットル位置再現マップ」で、コートの外枠・
+    保留エリアの点線枠・中央線・スロウライン・距離ラベルを描いた背景画像を作る。
+    これらは本来ドラッグされたくない「地図の装飾」だが、st_canvasのdrawing_mode=
+    "transform"は、initial_drawingの各オブジェクトにselectable=False/evented=False
+    を指定していても、モード側のconfigureCanvas()が強制的に全オブジェクトを
+    selectable=evented=Trueへ上書きしてしまう（streamlit-drawable-canvas 0.9.3の
+    仕様）。そのため装飾をFabricオブジェクトとして置くと、スマホのタッチ操作で
+    うっかり選択・ドラッグできてしまい、枠がズレて見える不具合があった。
+    これらをst_canvasのbackground_imageとして渡す画像に焼き込んでおけば、
+    Fabricのオブジェクトツリーに存在しなくなり、構造的に操作できなくなる
+    （ドラッグ可能なのはスキットルのピン＝テキストオブジェクトだけになる）。
+    @st.cache_resourceで1回だけ生成し、以降は使い回す（引数が同じ値である限り）"""
+    img = Image.new("RGB", (canvas_width, canvas_height), "#f8fafc")
+    draw = ImageDraw.Draw(img)
+
+    def dashed_rect(x0, y0, x1, y1, color, width, dash=4, gap=4):
+        for ax0, ay0, ax1, ay1 in [(x0, y0, x1, y0), (x1, y0, x1, y1),
+                                     (x1, y1, x0, y1), (x0, y1, x0, y0)]:
+            length = math.hypot(ax1 - ax0, ay1 - ay0)
+            if length == 0:
+                continue
+            dx, dy = (ax1 - ax0) / length, (ay1 - ay0) / length
+            pos = 0.0
+            while pos < length:
+                seg_end = min(pos + dash, length)
+                draw.line([(ax0 + dx * pos, ay0 + dy * pos),
+                           (ax0 + dx * seg_end, ay0 + dy * seg_end)], fill=color, width=width)
+                pos += dash + gap
+
+    dashed_rect(10, 10, 120, court_height - 10, "#94a3b8", 1)
+    draw.rectangle([court_start_x, 0, court_start_x + court_width, court_height],
+                    outline="#475569", width=2)
+    draw.line([(center_x, 0), (center_x, court_height)], fill="#cbd5e1", width=1)
+    throw_y = court_height - int(3.5 * scale_unit)
+    draw.line([(court_start_x, throw_y), (court_start_x + court_width, throw_y)],
+               fill="#f59e0b", width=2)
+
+    font = ImageFont.load_default(size=11)
+    for m in range(1, 10):
+        label = f"{m}m"
+        tx, ty = court_start_x - 18, court_height - int(m * scale_unit)
+        bbox = draw.textbbox((0, 0), label, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        draw.text((tx - tw / 2, ty - th / 2), label, fill="#94a3b8", font=font)
+
+    return img
+
 # --- メニュー ---
 if st.query_params.get("page") == "sim":
     st.session_state['_page'] = "🤖 AI戦術提示シミュレーター"
@@ -2693,32 +2766,17 @@ elif page == "🤖 AI戦術提示シミュレーター":
             7:"⑦",8:"⑧",9:"⑨",10:"⑩",11:"⑪",12:"⑫"
         }
 
-        court_objects = [
-            {"type":"rect","left":10,"top":10,"width":110,"height":COURT_HEIGHT-20,
-             "fill":"rgba(0,0,0,0)","stroke":"#94a3b8","strokeWidth":1.5,
-             "strokeDashArray":[4,4],"selectable":False,"evented":False,
-             "lockMovementX":True,"lockMovementY":True},
-            {"type":"rect","left":COURT_START_X,"top":0,
-             "width":COURT_WIDTH,"height":COURT_HEIGHT,
-             "fill":"rgba(0,0,0,0)","stroke":"#475569","strokeWidth":2,
-             "selectable":False,"evented":False,"lockMovementX":True,"lockMovementY":True},
-            {"type":"line","x1":CENTER_X,"y1":0,"x2":CENTER_X,"y2":COURT_HEIGHT,
-             "stroke":"#cbd5e1","strokeWidth":1.5,"selectable":False,"evented":False,
-             "lockMovementX":True,"lockMovementY":True},
-            {"type":"line",
-             "x1":COURT_START_X,"y1":COURT_HEIGHT-int(3.5*SCALE_UNIT),
-             "x2":COURT_START_X+COURT_WIDTH,"y2":COURT_HEIGHT-int(3.5*SCALE_UNIT),
-             "stroke":"#f59e0b","strokeWidth":1.5,"selectable":False,"evented":False,
-             "lockMovementX":True,"lockMovementY":True},
-        ]
-        for m in range(1, 10):
-            court_objects.append({
-                "type":"text","text":f"{m}m",
-                "left":COURT_START_X-18,"top":COURT_HEIGHT-int(m*SCALE_UNIT),
-                "fontSize":9,"fill":"#94a3b8",
-                "originX":"center","originY":"center",
-                "selectable":False,"evented":False
-            })
+        # コートの外枠・保留エリアの点線枠・中央線・スロウライン・距離ラベルは、
+        # Fabricオブジェクトとしてではなく背景画像として描画する（詳しい理由は
+        # _build_court_map_backgroundのdocstring参照：drawing_mode="transform"は
+        # これらにselectable=False/evented=Falseを指定していても強制的に
+        # selectable=evented=Trueへ上書きしてしまい、スマホでうっかり枠をドラッグ
+        # できてしまっていたため）。court_objectsにはドラッグ対象のピンだけを置く
+        court_bg_image = _build_court_map_background(
+            CANVAS_WIDTH, CANVAS_HEIGHT, COURT_WIDTH, COURT_HEIGHT,
+            COURT_START_X, CENTER_X, SCALE_UNIT
+        )
+        court_objects = []
         for num in range(1, 13):
             coords = st.session_state.skittle_m_coords[num]
             if coords is not None:
@@ -2751,6 +2809,7 @@ elif page == "🤖 AI戦術提示シミュレーター":
 
         canvas_result = st_canvas(
             stroke_width=1, background_color="#f8fafc",
+            background_image=court_bg_image,
             drawing_mode="transform",
             width=CANVAS_WIDTH, height=CANVAS_HEIGHT,
             initial_drawing={"objects": court_objects},
