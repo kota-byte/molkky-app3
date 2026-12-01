@@ -430,6 +430,9 @@ _COLLATERAL_DIRECTION_FACTOR = 0.42
 # ブレンドせず直接反映する。以前は4本までしか記録が無かったが、5本・10本・
 # 11本という裾の長いケースも観測されたため範囲を広げた
 _GASHA_COUNT_WEIGHTS = {2: 19, 3: 6, 4: 5, 5: 2, 10: 1, 11: 2}
+# _GASHA_COUNT_WEIGHTS自体は変わらないので、その合計も_expected_partial_hit_value
+# が呼ばれるたび計算し直さず1回だけ計算しておく
+_GASHA_COUNT_TOTAL_WEIGHT = sum(_GASHA_COUNT_WEIGHTS.values())
 
 def _weighted_sample_without_replacement(candidates, weights, k):
     candidates = list(candidates)
@@ -491,8 +494,7 @@ def _expected_partial_hit_value(target_num, coords_dict):
     total_w = sum(weights)
     single_hit_value = sum(c * w for c, w in zip(candidates, weights)) / total_w if total_w > 0 else 0.0
     max_k = len(candidates)
-    total_count_w = sum(_GASHA_COUNT_WEIGHTS.values())
-    gasha_value = sum(min(k, max_k) * w for k, w in _GASHA_COUNT_WEIGHTS.items()) / total_count_w
+    gasha_value = sum(min(k, max_k) * w for k, w in _GASHA_COUNT_WEIGHTS.items()) / _GASHA_COUNT_TOTAL_WEIGHT
     gasha_prob = _gasha_prob_for_candidate_count(max_k)
     return gasha_prob * gasha_value + (1 - gasha_prob) * single_hit_value
 
@@ -663,6 +665,12 @@ def run_simulation(
     # get_partial_hit_value（「得点あり失敗・ガシャ」になった場合の期待点数）
     # のキャッシュ。geom_cacheと同じ理由・同じタイミングでクリアする
     partial_hit_cache = {}
+    # get_flag_count_for（_other_rate_forに渡す「障害物フラグが立っている
+    # 方位の数」）のキャッシュ。geom_cache[n][0]（方位フラグの辞書）が
+    # 変わらない間はsum(...)の結果も同じなのに、EV計算のループで候補nの
+    # other_rateを毎回計算し直すたびsum()を呼び直していた。geom_cacheと
+    # 同じ理由・同じタイミングでクリアする
+    flag_count_cache = {}
     # _greedy_valueの結果キャッシュ。盤面（coords_dict）が変わらない間は同じ
     # (score, active_now, depth)に対する評価値は必ず同じになる。50点を超えた
     # 手は点数に関わらず一律25点に戻るため、shortlist中の複数候補が同じ
@@ -728,6 +736,17 @@ def run_simulation(
             partial_hit_cache[num] = _expected_partial_hit_value(num, coords_dict)
         return partial_hit_cache[num]
 
+    def get_flag_count_for(num, coords_dict):
+        """_other_rate_forに渡す「障害物フラグが立っている方位の数」の
+        キャッシュ付きラッパー。EV計算のループで同じ候補numのother_rateを
+        何度も参照する（_greedy_value・pick_targetどちらからも）ため、
+        geom_cache同様に盤面が動くまで使い回す"""
+        if num not in flag_count_cache:
+            if num not in geom_cache:
+                geom_cache[num] = get_obstacle_info(num, coords_dict)
+            flag_count_cache[num] = sum(geom_cache[num][0].values())
+        return flag_count_cache[num]
+
     def move_skittle(coords_dict, num):
         """num番のスキットルを倒れた位置に移動"""
         if coords_dict.get(num) is None:
@@ -741,6 +760,7 @@ def run_simulation(
         rate_key_cache.clear()
         greedy_memo.clear()
         partial_hit_cache.clear()
+        flag_count_cache.clear()
 
     def _greedy_value(score, active_now, active_tuple, coords_dict, shortlist_size=8, personalize=True, depth=1):
         """局面の良さの見積もり。depth段階先読みする。depth<=0の時は「近さ×
@@ -790,7 +810,7 @@ def run_simulation(
             # resolve_partial_hitで正しく得点しているのに、pick_target/
             # _greedy_valueが「どの的を狙うか」を決める段階ではその得点を
             # 無視していた、という食い違いがあった）
-            other_rate = _other_rate_for(sum(geom_cache[n][0].values()))
+            other_rate = _other_rate_for(get_flag_count_for(n, coords_dict))
             new_score = score + n
             if new_score == 50:
                 # 簡易値(rate/(1+closeness))のスケールは0〜1（closeness=0・
@@ -871,7 +891,7 @@ def run_simulation(
             # 参照）。この分岐は得点が入った扱いなので、value_missと違い
             # miss_countによるゼロ扱いの対象にはしない（＝ここで点が入れば
             # 連続ミスはリセットされ、確実な負けではなくなるため）
-            other_rate = _other_rate_for(sum(geom_cache[n][0].values()))
+            other_rate = _other_rate_for(get_flag_count_for(n, coords_dict))
             new_score = score + n
             if new_score == 50:
                 value_success = 1.0  # 即勝ち。_greedy_valueと同じ0〜1スケールに揃える
@@ -921,9 +941,11 @@ def run_simulation(
     for _n in base_active:
         get_rate_for(_n, skittle_coords)
         get_partial_hit_value(_n, skittle_coords)
+        get_flag_count_for(_n, skittle_coords)
     _pristine_geom_cache = dict(geom_cache)
     _pristine_rate_key_cache = dict(rate_key_cache)
     _pristine_partial_hit_cache = dict(partial_hit_cache)
+    _pristine_flag_count_cache = dict(flag_count_cache)
 
     # 安全な（当てても50点を超えない）的が1本でもあれば、バースト確定の的は
     # そもそも推薦候補にしない（_non_bust_candidatesの説明の通り、実際の
@@ -944,6 +966,8 @@ def run_simulation(
             rate_key_cache.update(_pristine_rate_key_cache)
             partial_hit_cache.clear()
             partial_hit_cache.update(_pristine_partial_hit_cache)
+            flag_count_cache.clear()
+            flag_count_cache.update(_pristine_flag_count_cache)
             greedy_memo.clear()
 
             ms = my_score
@@ -951,7 +975,7 @@ def run_simulation(
 
             # 自分の1投目
             my_rate = get_rate_for(target_num, sim_coords)
-            my_other_rate = _other_rate_for(sum(geom_cache[target_num][0].values()))
+            my_other_rate = _other_rate_for(get_flag_count_for(target_num, sim_coords))
             result = random.random()
             if result < my_rate:
                 ms += target_num
@@ -990,7 +1014,7 @@ def run_simulation(
                 if turn_idx == 0:
                     # 自分のターン
                     best, rate2 = pick_target(ms, active_now, sim_coords, miss_count=mm)
-                    other_rate2 = _other_rate_for(sum(geom_cache[best][0].values()))
+                    other_rate2 = _other_rate_for(get_flag_count_for(best, sim_coords))
 
                     r2 = random.random()
                     if r2 < rate2:
@@ -1025,7 +1049,7 @@ def run_simulation(
                     # 引きずられて人によって変わってしまうのはおかしいため）
                     opp = opp_states[turn_idx - 1]
                     opp_target, opp_rate = pick_target(opp["score"], active_now, sim_coords, personalize=False, miss_count=opp["miss"])
-                    other_rate3 = _other_rate_for(sum(geom_cache[opp_target][0].values()))
+                    other_rate3 = _other_rate_for(get_flag_count_for(opp_target, sim_coords))
 
                     r3 = random.random()
                     if r3 < opp_rate:
