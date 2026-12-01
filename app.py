@@ -2500,12 +2500,13 @@ elif page == "🎯 投擲データ記録":
         # skittle_save_snapshotsシートに残す（評価実験のthrow_logsは記録中だけに
         # しか書かれないため、それとは別枠。この投擲の障害物判定もここまで
         # ずっとこの「投げる前」の配置を前提に使ってきている）
+        _pre_throw_coords_json = _coords_json(st.session_state.skittle_m_coords)
         append_skittle_save_snapshot({
             "ユーザーID": st.session_state.current_player,
             "タイムスタンプ": _now_jst().strftime("%Y-%m-%d %H:%M:%S"),
             "試合番号": exp["match_number"],
             "条件": exp["condition"],
-            "スキットル配置": _coords_json(st.session_state.skittle_m_coords),
+            "スキットル配置": _pre_throw_coords_json,
         })
 
         # この投擲の判定（障害物配置など）はここまで投げる前の盤面を前提に
@@ -2543,6 +2544,15 @@ elif page == "🎯 投擲データ記録":
                 _partner_live = _load_partner_score(_partner)
                 if _partner_live:
                     _snap_opp_score, _snap_opp_miss = _partner_live
+            # スキットル配置も得点・連続ミスと同じ理由で空のことがある。
+            # こちらも上のappend_skittle_save_snapshotで使ったのと同じ
+            # 「投げる前」のライブな配置（_pre_throw_coords_json）があるので、
+            # snapshot側が空の時だけそれで埋める（"{}"のような空オブジェクトの
+            # JSON文字列もここでは「配置なし」と同じ扱いでよいので、素の文字列
+            # の長さだけで空かどうかを判定する）
+            _snap_coords_json = snapshot.get("skittle_coords_json", "")
+            if not _snap_coords_json or _snap_coords_json == "{}":
+                _snap_coords_json = _pre_throw_coords_json
             append_throw_log({
                 "ユーザーID": st.session_state.current_player,
                 "試合番号": exp["match_number"],
@@ -2561,7 +2571,7 @@ elif page == "🎯 投擲データ記録":
                 "実際に選んだスキットル番号": target_no,
                 "投擲結果": success_val,
                 "倒れたスキットル番号": hit_no if success_val == "得点あり失敗" and hit_no else "",
-                "スキットル配置": snapshot.get("skittle_coords_json", ""),
+                "スキットル配置": _snap_coords_json,
                 "タイムスタンプ": _now_jst().strftime("%Y-%m-%d %H:%M:%S"),
                 "スキットル配置（投擲後）": post_coords_json,
             })
