@@ -1879,6 +1879,11 @@ def _force_sync_skittle_layout():
     st.session_state.skittle_m_coords = _new_coords
     st.session_state.pending_camera_coords = None
     st.session_state.last_target_no_for_autofill = None
+    # canvas_versionを進めてcanvas_keyを変えないと、画面2のst_canvasは
+    # initial_drawingをcanvas_version変化時にしか取り込まないため、
+    # skittle_m_coordsをここで更新しても見た目には反映されない
+    # （「マップ更新」ボタンを押しても表示が切り替わらない、という形で発覚）
+    st.session_state['canvas_version'] = st.session_state.get('canvas_version', 0) + 1
     if _updated_at is not None:
         st.session_state.skittle_layout_last_seen = _updated_at
     if st.session_state.get('board_share_partner'):
