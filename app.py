@@ -442,16 +442,18 @@ def _weighted_sample_without_replacement(candidates, weights, k):
         weights.pop(idx)
     return chosen
 
-def resolve_partial_hit(target_num, coords_dict, move_fn):
-    """「得点あり失敗」の分岐（_other_rate_forで決まる確率）の中身を解決する。別の1本だけに
-    当たるか、複数本まとめて倒れる「ガシャ」（倒した本数が得点）になる
-    かは、0.5m以内の候補数が多いほど起きやすいという実データの傾向に
-    合わせて段階的に確率を変える。倒れたスキットルはmove_fnで移動させる。
-    戻り値は加算すべき得点（候補が無ければ0）"""
+# 巻き込み候補とみなす狙った的からの距離。2026-12-01時点ではまだ
+# 検証中の値（hit_no+投擲前座標の実データ8件では中央値0.78m・1.0m以内で
+# 75%捕捉という結果が出ており、0.5mは狭すぎる可能性がある）
+_COLLATERAL_RADIUS_M = 0.5
+
+def _collateral_candidates(target_num, coords_dict):
+    """targetの周囲_COLLATERAL_RADIUS_M以内にある候補番号と、それぞれの
+    巻き込まれやすさの重みを返す（resolve_partial_hitとEV計算側の
+    _expected_partial_hit_valueの両方から使う共通ロジック）"""
     target_coord = coords_dict.get(target_num)
     if target_coord is None:
-        return 0
-
+        return [], []
     candidates = []
     weights = []
     for n, c in coords_dict.items():
@@ -460,7 +462,7 @@ def resolve_partial_hit(target_num, coords_dict, move_fn):
         dx = c[0] - target_coord[0]
         dy = c[1] - target_coord[1]
         dist = math.sqrt(dx**2 + dy**2)
-        if dist <= 0.5:
+        if dist <= _COLLATERAL_RADIUS_M:
             candidates.append(n)
             # 近いほど重みが大きい。実データ上、狙った的より左側にある
             # 候補の方が右側にある候補より巻き込まれやすい傾向があった
@@ -468,7 +470,39 @@ def resolve_partial_hit(target_num, coords_dict, move_fn):
             # 加える（前後方向は実データ上ほぼ差が無かったため中立のまま）
             direction_mult = 1.0 - _COLLATERAL_DIRECTION_FACTOR * (dx / dist if dist > 0 else 0)
             weights.append((1.0 / (dist + 0.1)) * direction_mult)
+    return candidates, weights
 
+def _expected_partial_hit_value(target_num, coords_dict):
+    """pick_target/_greedy_valueのEV計算用に、「得点あり失敗・ガシャ」に
+    なった場合に平均してどれだけ得点が見込めるかの期待値を返す
+    （resolve_partial_hitと違い実際には盤面を動かさず、1回サンプリングも
+    しない）。ガシャになる確率はresolve_partial_hitと同じ
+    _gasha_prob_for_candidate_countを使い、単発ヒットの期待値は候補の
+    番号を重み付き平均、ガシャの期待値は_GASHA_COUNT_WEIGHTSの本数を
+    重み付き平均（_weighted_sample_without_replacementと同じく候補数で
+    頭打ち）して混ぜ合わせる。個々の候補・本数ごとに分けて評価するわけ
+    ではなく単一の期待値（点数の期待値）に潰した上でEV計算に使うため、
+    「部分成功でちょうど50に届く」ケースを厳密には区別できない近似で
+    あることに注意（的を外れた場合の点数のブレ自体は小さいため実用上の
+    影響は限定的と考えている）"""
+    candidates, weights = _collateral_candidates(target_num, coords_dict)
+    if not candidates:
+        return 0.0
+    total_w = sum(weights)
+    single_hit_value = sum(c * w for c, w in zip(candidates, weights)) / total_w if total_w > 0 else 0.0
+    max_k = len(candidates)
+    total_count_w = sum(_GASHA_COUNT_WEIGHTS.values())
+    gasha_value = sum(min(k, max_k) * w for k, w in _GASHA_COUNT_WEIGHTS.items()) / total_count_w
+    gasha_prob = _gasha_prob_for_candidate_count(max_k)
+    return gasha_prob * gasha_value + (1 - gasha_prob) * single_hit_value
+
+def resolve_partial_hit(target_num, coords_dict, move_fn):
+    """「得点あり失敗」の分岐（_other_rate_forで決まる確率）の中身を解決する。別の1本だけに
+    当たるか、複数本まとめて倒れる「ガシャ」（倒した本数が得点）になる
+    かは、0.5m以内の候補数が多いほど起きやすいという実データの傾向に
+    合わせて段階的に確率を変える。倒れたスキットルはmove_fnで移動させる。
+    戻り値は加算すべき得点（候補が無ければ0）"""
+    candidates, weights = _collateral_candidates(target_num, coords_dict)
     if not candidates:
         return 0
 
@@ -626,6 +660,9 @@ def run_simulation(
     # 同じ候補のレートを何度も参照するため、盤面が動くまでキャッシュする
     # （move_skittleで駒が動いたら必ずクリアする）
     geom_cache = {}
+    # get_partial_hit_value（「得点あり失敗・ガシャ」になった場合の期待点数）
+    # のキャッシュ。geom_cacheと同じ理由・同じタイミングでクリアする
+    partial_hit_cache = {}
     # _greedy_valueの結果キャッシュ。盤面（coords_dict）が変わらない間は同じ
     # (score, active_now, depth)に対する評価値は必ず同じになる。50点を超えた
     # 手は点数に関わらず一律25点に戻るため、shortlist中の複数候補が同じ
@@ -682,6 +719,15 @@ def run_simulation(
             rate_memo[key] = get_success_rate(d, obs, df, close_count, near_count, personalize=personalize, dir_count=_df_dir_count)
         return rate_memo[key]
 
+    def get_partial_hit_value(num, coords_dict):
+        """_expected_partial_hit_value（的ごとに周囲の巻き込み候補を毎回
+        幾何計算し直す、get_obstacle_infoと同じくらい重い処理）のキャッシュ
+        付きラッパー。geom_cache等と同じく盤面が動くまでは使い回し、
+        move_skittleで一緒にクリアする"""
+        if num not in partial_hit_cache:
+            partial_hit_cache[num] = _expected_partial_hit_value(num, coords_dict)
+        return partial_hit_cache[num]
+
     def move_skittle(coords_dict, num):
         """num番のスキットルを倒れた位置に移動"""
         if coords_dict.get(num) is None:
@@ -694,12 +740,14 @@ def run_simulation(
         geom_cache.clear()
         rate_key_cache.clear()
         greedy_memo.clear()
+        partial_hit_cache.clear()
 
     def _greedy_value(score, active_now, active_tuple, coords_dict, shortlist_size=8, personalize=True, depth=1):
         """局面の良さの見積もり。depth段階先読みする。depth<=0の時は「近さ×
         成功率」だけの簡易値（従来の計算）。depth>=1の時は、候補ごとに
-        「成功した場合」「外した場合」の次局面をdepth-1段で評価し、成功率で
-        重み付けしたEVを使う（pick_targetのEV計算と同じ考え方を、的選びの
+        「成功した場合」「得点あり失敗・ガシャで部分的に点が入った場合」
+        「完全に外した場合」の3通りの次局面をdepth-1段で評価し、それぞれの
+        確率で重み付けしたEVを使う（pick_targetのEV計算と同じ考え方を、的選びの
         内部評価にも適用したもの）。
         簡易値だけだと、的を当てた後の残り点数が小さいほど高く評価されて
         しまい、その後に続けやすいかを無視してしまう（実際にはフル
@@ -734,6 +782,15 @@ def run_simulation(
         best = -1.0
         for n in shortlist:
             rate = get_rate_for(n, coords_dict, personalize)
+            # 「成功」でも「完全ミス」でもない「得点あり失敗・ガシャ」の分岐
+            # （resolve_partial_hitが実際に処理する側）も期待値に含める。
+            # 以前はrate（きれいに成功する確率）とその補集合（＝完全ミス）
+            # の2択だけで評価しており、外しても部分的に点が入る可能性を
+            # 一切見ていなかった（run_simulationの実際の試行では
+            # resolve_partial_hitで正しく得点しているのに、pick_target/
+            # _greedy_valueが「どの的を狙うか」を決める段階ではその得点を
+            # 無視していた、という食い違いがあった）
+            other_rate = _other_rate_for(sum(geom_cache[n][0].values()))
             new_score = score + n
             if new_score == 50:
                 # 簡易値(rate/(1+closeness))のスケールは0〜1（closeness=0・
@@ -750,16 +807,38 @@ def run_simulation(
                 # ちょうどnを当てれば勝てる」局面を正しく評価できなくなる。
                 # 実際にこれが原因で的の優劣を取り違えるケースがあった）
                 value_success = _greedy_value(new_score, active_now, active_tuple, coords_dict, shortlist_size, personalize, depth - 1)
-            ev = rate * value_success + (1 - rate) * value_miss
+            # 得点あり失敗・ガシャになった場合の期待点数を1つの数値に潰して
+            # 次局面を評価する近似（本当は候補・本数ごとの分布を評価すべきだが、
+            # 1手ごとにその分布をさらに先読みするのは重すぎるため）。
+            # ちょうど50に乗る偶然は拾えないが、外れた時の得点のブレ自体は
+            # 小さいため実用上の影響は限定的と考えている。
+            # なお、周囲0.5m以内に巻き込み候補が1つも無い的（実際の盤面では
+            # 過半数を占める）は期待点数が0になり、これは「完全ミス」と全く
+            # 同じ局面（スコア・盤面とも不変）なので、わざわざ_greedy_valueを
+            # 呼び直さずvalue_missをそのまま使い回す（同じ引数での再帰呼び出し
+            # はどのみちgreedy_memoでキャッシュされ結果は同じだが、関数呼び出し
+            # 自体の回数を減らせる）
+            expected_delta = get_partial_hit_value(n, coords_dict)
+            if expected_delta == 0.0:
+                value_partial = value_miss
+            else:
+                partial_score = score + expected_delta
+                if partial_score >= 50:
+                    value_partial = 1.0 if partial_score == 50 else _greedy_value(25, active_now, active_tuple, coords_dict, shortlist_size, personalize, depth - 1)
+                else:
+                    value_partial = _greedy_value(round(partial_score), active_now, active_tuple, coords_dict, shortlist_size, personalize, depth - 1)
+            miss_rate = max(0.0, 1 - rate - other_rate)
+            ev = rate * value_success + other_rate * value_partial + miss_rate * value_miss
             if ev > best:
                 best = ev
         greedy_memo[memo_key] = best
         return best
 
     def pick_target(score, active_now, coords_dict, shortlist_size=8, personalize=True, miss_count=0):
-        """1手先読みで番号を選ぶ。候補ごとに「成功した場合」「外した場合」
-        それぞれの次局面のだいたいの良さ（_greedy_value、先読み無し）を
-        見積もり、成功率で重み付けした期待値が一番高い候補を選ぶ。
+        """1手先読みで番号を選ぶ。候補ごとに「成功した場合」「得点あり失敗・
+        ガシャで部分的に点が入った場合」「完全に外した場合」それぞれの次局面の
+        だいたいの良さ（_greedy_value、先読み無し）を見積もり、それぞれの
+        確率で重み付けした期待値が一番高い候補を選ぶ。
         単純な「近さ×成功率」だけだと、残り点数の数字の相性次第で
         バーストしやすい手を選んでしまうことがあったため。
         成功率の計算は重いので、まず近さだけで候補をshortlist_size件に
@@ -787,6 +866,12 @@ def run_simulation(
         best_rate = 0.0
         for n in shortlist:
             rate = get_rate_for(n, coords_dict, personalize)
+            # _greedy_valueと同じく、「得点あり失敗・ガシャ」で部分的に点が
+            # 入る可能性もEVに含める（詳しい理由は_greedy_value内のコメント
+            # 参照）。この分岐は得点が入った扱いなので、value_missと違い
+            # miss_countによるゼロ扱いの対象にはしない（＝ここで点が入れば
+            # 連続ミスはリセットされ、確実な負けではなくなるため）
+            other_rate = _other_rate_for(sum(geom_cache[n][0].values()))
             new_score = score + n
             if new_score == 50:
                 value_success = 1.0  # 即勝ち。_greedy_valueと同じ0〜1スケールに揃える
@@ -796,7 +881,29 @@ def run_simulation(
                 # nを当てても的は消えず移動するだけなので、次局面の候補から
                 # nを除外しない（_greedy_value内と同じ理由）
                 value_success = _greedy_value(new_score, active_now, active_tuple, coords_dict, shortlist_size, personalize)
-            ev = rate * value_success + (1 - rate) * value_miss
+            expected_delta = get_partial_hit_value(n, coords_dict)
+            if expected_delta == 0.0:
+                # 巻き込み候補が無い的（実際の盤面では過半数を占める）は
+                # 得点あり失敗になってもスコア・盤面は変わらない。ただし
+                # 実際の試合では「得点あり失敗」に分類された時点で連続ミス数は
+                # リセットされる（巻き込みが0本でも3連続ミス落ちの対象には
+                # ならない）ので、miss_count>=2でvalue_missを確実な負け(0)に
+                # 上書きしている場合はそれをそのまま使い回せない。その場合だけ
+                # 「普通に続いた場合の価値」を別途求める（_greedy_valueの結果は
+                # memo化されているので、同じ引数で呼んでも毎回計算し直しには
+                # ならない）
+                if miss_count >= 2:
+                    value_partial = _greedy_value(score, active_now, active_tuple, coords_dict, shortlist_size, personalize)
+                else:
+                    value_partial = value_miss
+            else:
+                partial_score = score + expected_delta
+                if partial_score >= 50:
+                    value_partial = 1.0 if partial_score == 50 else _greedy_value(25, active_now, active_tuple, coords_dict, shortlist_size, personalize)
+                else:
+                    value_partial = _greedy_value(round(partial_score), active_now, active_tuple, coords_dict, shortlist_size, personalize)
+            miss_rate = max(0.0, 1 - rate - other_rate)
+            ev = rate * value_success + other_rate * value_partial + miss_rate * value_miss
             if ev > best_ev:
                 best_ev = ev
                 best_n = n
@@ -813,8 +920,10 @@ def run_simulation(
     # する（的を倒して盤面が動いたら、move_skittle側で通常通り空にする）
     for _n in base_active:
         get_rate_for(_n, skittle_coords)
+        get_partial_hit_value(_n, skittle_coords)
     _pristine_geom_cache = dict(geom_cache)
     _pristine_rate_key_cache = dict(rate_key_cache)
+    _pristine_partial_hit_cache = dict(partial_hit_cache)
 
     # 安全な（当てても50点を超えない）的が1本でもあれば、バースト確定の的は
     # そもそも推薦候補にしない（_non_bust_candidatesの説明の通り、実際の
@@ -833,6 +942,8 @@ def run_simulation(
             geom_cache.update(_pristine_geom_cache)
             rate_key_cache.clear()
             rate_key_cache.update(_pristine_rate_key_cache)
+            partial_hit_cache.clear()
+            partial_hit_cache.update(_pristine_partial_hit_cache)
             greedy_memo.clear()
 
             ms = my_score
