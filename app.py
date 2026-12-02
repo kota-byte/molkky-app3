@@ -3008,9 +3008,9 @@ elif page == "🤖 AI戦術提示シミュレーター":
         _no_app_mode = exp_recording and exp_condition != "アプリあり"
 
         _SIM_SPEED_OPTIONS = {
-            "速い（9〜17秒）": 300,
-            "標準（26〜39秒）": 800,
-            "精密（52〜89秒）": 2000,
+            "速い": 300,
+            "標準": 800,
+            "精密": 2000,
         }
         if not _no_app_mode:
             _sim_speed_label = st.radio(
