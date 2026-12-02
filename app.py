@@ -2468,7 +2468,7 @@ elif page == "🎯 投擲データ記録":
         format_func=lambda v: _result_labels.get(v, v),
     )
     if success_val == "得点あり失敗":
-        hit_no = st.selectbox("倒れたスキットル番号", list(range(1, 13)))
+        hit_no = st.selectbox("倒れたスキットル番号", list(range(1, 13)), filter_mode=None)
     else:
         hit_no = None
     if success_val == "ガシャ（複数本倒れた）":
