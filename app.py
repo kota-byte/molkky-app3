@@ -2408,6 +2408,8 @@ elif page == "🎯 投擲データ記録":
                 flags = get_obstacle_flags(target_no, st.session_state.skittle_m_coords)
                 for k in st.session_state.obstacles:
                     st.session_state.obstacles[k] = bool(flags.get(k, 0))
+                _gasha_candidates, _ = _collateral_candidates(target_no, st.session_state.skittle_m_coords)
+                st.session_state["gasha_count_input"] = max(2, min(12, len(_gasha_candidates))) if _gasha_candidates else 2
             else:
                 target_coord_missing = True
 
@@ -2472,7 +2474,7 @@ elif page == "🎯 投擲データ記録":
     else:
         hit_no = None
     if success_val == "ガシャ（複数本倒れた）":
-        gasha_count = st.number_input("倒れた本数", min_value=2, max_value=12, value=2, step=1)
+        gasha_count = st.number_input("倒れた本数", min_value=2, max_value=12, value=2, step=1, key="gasha_count_input")
     else:
         gasha_count = None
 
