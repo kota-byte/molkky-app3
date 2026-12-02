@@ -1206,6 +1206,7 @@ if st.session_state.current_player is None:
             "登録済みプレイヤー", existing_players,
             index=None, placeholder="選択してください",
             label_visibility="collapsed",
+            filter_mode=None,
         )
         if st.button("このプレイヤーでログイン", type="primary", use_container_width=True):
             if selected_player:
