@@ -100,6 +100,7 @@ def init_db():
         s.execute(text("ALTER TABLE throw_logs ADD COLUMN IF NOT EXISTS player TEXT"))
         s.execute(text("ALTER TABLE throw_logs ADD COLUMN IF NOT EXISTS gasha_count INTEGER"))
         s.execute(text("ALTER TABLE players ADD COLUMN IF NOT EXISTS share_partner TEXT"))
+        s.execute(text("ALTER TABLE match_win_events ADD COLUMN IF NOT EXISTS result_for_target TEXT DEFAULT '負け'"))
 
         # 導入前の既存データ（プレイヤー未設定）は kota のデータとして移行
         s.execute(text("INSERT INTO players (name) VALUES ('kota') ON CONFLICT (name) DO NOTHING"))
@@ -1319,35 +1320,39 @@ def _load_partner_score(partner_name):
         return None
     return int(result.iloc[0]["score"]), int(result.iloc[0]["miss"])
 
-def _notify_partner_of_win(partner_name, winner_name, winner_final_score):
-    """自分がちょうど50点に到達して勝った瞬間、記録中の相手にもそれを伝える
-    ためのイベントをDBに置く。相手側はこれを_poll_skittle_layout_from_camera()
-    で検知し、相手自身のmatch_logsにも自動で「負け」を記録する。勝った側の
-    得点はこの時点で渡しておかないと、相手がイベントを検知する頃には勝った側の
-    得点がすでに0にリセットされてしまっている"""
+def _notify_partner_of_match_end(partner_name, self_name, self_final_score, result_for_target):
+    """自分の試合がちょうど50点到達・3連続ミスのいずれかで終わった瞬間、記録中の
+    相手にもそれを伝えるためのイベントをDBに置く。相手側はこれを
+    _poll_skittle_layout_from_camera()で検知し、相手自身のmatch_logsにも自動で
+    結果を記録する。result_for_targetは相手側が記録すべき勝敗（自分が50点到達で
+    勝った場合は相手側は「負け」、自分が3連続ミスで敗北した場合は相手側は「勝ち」）。
+    自分の得点はこの時点で渡しておかないと、相手がイベントを検知する頃には
+    自分の得点がすでに0にリセットされてしまっている"""
     with db_conn.session as s:
         s.execute(
-            text('''INSERT INTO match_win_events (target_player, winner_name, winner_final_score, created_at)
-                    VALUES (:target, :winner, :score, now())
+            text('''INSERT INTO match_win_events
+                    (target_player, winner_name, winner_final_score, result_for_target, created_at)
+                    VALUES (:target, :self_name, :self_score, :result, now())
                     ON CONFLICT (target_player) DO UPDATE SET
-                        winner_name = :winner, winner_final_score = :score, created_at = now()'''),
-            {"target": partner_name, "winner": winner_name, "score": winner_final_score}
+                        winner_name = :self_name, winner_final_score = :self_score,
+                        result_for_target = :result, created_at = now()'''),
+            {"target": partner_name, "self_name": self_name, "self_score": self_final_score, "result": result_for_target}
         )
         s.commit()
 
 def _consume_win_event(player_name):
-    """自分宛てに「相手が勝った」イベントが無いか確認し、あれば取り出して
+    """自分宛てに「相手の試合が終わった」イベントが無いか確認し、あれば取り出して
     消費する（読んだら即削除し、同じイベントを二重処理しないようにする）。
-    無ければNone"""
+    戻り値は(相手の名前, 相手の最終得点, 自分が記録すべき勝敗)、無ければNone"""
     with db_conn.session as s:
         result = s.execute(
             text('''DELETE FROM match_win_events WHERE target_player = :name
-                    RETURNING winner_name, winner_final_score'''),
+                    RETURNING winner_name, winner_final_score, result_for_target'''),
             {"name": player_name}
         )
         row = result.fetchone()
         s.commit()
-    return (row[0], row[1]) if row is not None else None
+    return (row[0], row[1], row[2]) if row is not None else None
 
 def _score_card_html(name, score, miss, icon="👤", dashed=False, placeholder=False, active=None):
     """得点カードのHTML（ユーザー名／大きな得点／連続ミスを表す3つの丸）を組み立てる。
@@ -1605,14 +1610,16 @@ def _reset_match_counters():
     exp["miss_loss"] = False
     st.session_state.pending_throw_snapshot = {}
 
-def _log_match_end(result, notify_partner=False, opp_final_score=None):
-    """試合の結果をmatch_logsに記録する。result=="勝ち"かつnotify_partner=True
-    （＝ちょうど50点に到達した自動判定の勝利）の場合は、記録中の相手にも
-    勝利イベントを通知し、相手側のポーリングで相手自身の「負け」も自動で
-    記録されるようにする。opp_final_scoreは、相手の勝利イベントを受けて
-    自分の「負け」を記録する側から呼ばれる時に使う：この時点で相手の得点を
-    DBから読み直すと、相手はすでに自分の得点を0にリセットした後なので、
-    イベント発生時に渡された確定値をそのまま使う必要がある"""
+def _log_match_end(result, notify_partner=False, opp_final_score=None, result_for_target="負け"):
+    """試合の結果をmatch_logsに記録する。notify_partner=True（＝50点到達の
+    自動勝利、または3連続ミスの自動敗北）の場合は、記録中の相手にも試合終了
+    イベントを通知し、相手側のポーリングで相手自身の結果（result_for_target、
+    デフォルトは「負け」＝自分が勝った場合。自分が3連続ミスで負けた場合は
+    相手側は「勝ち」になるのでresult_for_target="勝ち"を渡す）も自動で記録
+    されるようにする。opp_final_scoreは、相手からのイベントを受けて自分の
+    結果を記録する側から呼ばれる時に使う：この時点で相手の得点をDBから
+    読み直すと、相手はすでに自分の得点を0にリセットした後なので、イベント
+    発生時に渡された確定値をそのまま使う必要がある"""
     exp = st.session_state.experiment
     # リセットする前（＝この試合が終わった瞬間）の得点を記録する。勝ちの場合は
     # 自分の最終得点は定義上ちょうど50になる
@@ -1639,7 +1646,7 @@ def _log_match_end(result, notify_partner=False, opp_final_score=None):
         "相手の最終得点": _opp_final_score,
     })
     if notify_partner and _partner:
-        _notify_partner_of_win(_partner, st.session_state.current_player, ps['my_score_game'])
+        _notify_partner_of_match_end(_partner, st.session_state.current_player, ps['my_score_game'], result_for_target)
     _reset_match_counters()
     _reset_current_game()
 
@@ -1975,17 +1982,19 @@ def _poll_skittle_layout_from_camera():
     # なり、ガタつきが解消される
     st.empty()
 
-    # 共有相手がちょうど50点に達して自動的に勝利・試合終了した場合、こちら側にも
-    # それを伝えるイベントが無いか確認する。あれば（記録中なら）自分の
-    # match_logsにも自動で「負け」を記録し、次の試合へ進める。これが無いと、
-    # 勝った側だけmatch_logsに記録が残り、負けた側は手動で「試合終了」
-    # ダイアログを操作しない限り記録が残らなかった
+    # 共有相手の試合がちょうど50点到達・3連続ミスのいずれかで自動的に終了した
+    # 場合、こちら側にもそれを伝えるイベントが無いか確認する。あれば（記録中
+    # なら）自分のmatch_logsにも自動で結果（result_for_target。相手が50点
+    # 到達で勝った場合は自分が「負け」、相手が3連続ミスで負けた場合は自分が
+    # 「勝ち」）を記録し、次の試合へ進める。これが無いと、イベントを送った側
+    # だけmatch_logsに記録が残り、受け取る側は手動で「試合終了」ダイアログを
+    # 操作しない限り記録が残らなかった
     _win_event = _consume_win_event(st.session_state.current_player)
     if _win_event is not None:
-        _winner_name, _winner_final_score = _win_event
+        _opp_name, _opp_final_score, _result_for_me = _win_event
         _exp_for_loss = st.session_state.get('experiment')
         if _exp_for_loss and _exp_for_loss.get('recording'):
-            _log_match_end("負け", opp_final_score=_winner_final_score)
+            _log_match_end(_result_for_me, opp_final_score=_opp_final_score)
         if page != "🎯 投擲データ記録":
             # 投擲データ記録画面では、他の操作中にst.rerun()が割り込むと
             # 二重記録等の実害があり得るため強制rerunしない（_apply_pending_camera_coords
@@ -2668,12 +2677,18 @@ elif page == "🎯 投擲データ記録":
         else:
             ps['my_miss_game'] += 1
             if ps['my_miss_game'] >= 3:
-                ps['my_total_score'] += ps['my_score_game']
+                _final_score_before_loss = ps['my_score_game']
+                if exp['recording']:
+                    exp['miss_loss'] = True
+                    # リセットする前（＝3連続ミスが確定した瞬間）に記録しないと
+                    # match_logsの「自分の最終得点」が0になってしまう。相手にも
+                    # 通知し、相手側のポーリングで相手自身の「勝ち」も自動で
+                    # 記録されるようにする（自分が3連続ミスで負けた＝相手の勝ち）
+                    _log_match_end("負け", notify_partner=True, result_for_target="勝ち")
+                ps['my_total_score'] += _final_score_before_loss
                 ps['my_score_game'] = 0
                 ps['my_miss_game'] = 0
                 ps['game_message'] = "😢 3回連続ミス！このゲーム終了...次のゲームへ"
-                if exp['recording']:
-                    exp['miss_loss'] = True
 
         for k in st.session_state.obstacles:
             st.session_state.obstacles[k] = False
