@@ -2475,6 +2475,16 @@ elif page == "🎯 投擲データ記録":
         hit_no = None
     if success_val == "ガシャ（複数本倒れた）":
         gasha_count = st.number_input("倒れた本数", min_value=2, max_value=12, value=2, step=1, key="gasha_count_input")
+        # +/-ボタンでの調整はJS側で値を直接書き換えるのでreadOnlyでも効く。
+        # キーボードでの直接入力だけを塞ぎたいので、selectboxのfilter_mode=None
+        # のような専用オプションが無いnumber_inputはこちらで対応する
+        components.html(
+            """<script>
+            const input = window.parent.document.querySelector('input[aria-label="倒れた本数"]');
+            if (input) { input.readOnly = true; }
+            </script>""",
+            height=0,
+        )
     else:
         gasha_count = None
 
