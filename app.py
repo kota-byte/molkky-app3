@@ -2330,6 +2330,28 @@ elif page == "🎯 投擲データ記録":
             max-width: 33.33% !important;
             min-width: 0px !important;
         }
+        /* st.columns(6)はスマホ幅だと1マスが狭すぎてStreamlit既定の
+           レスポンシブ挙動で縦積みになってしまう（6列全部が1列ずつの
+           段になる）ため、obstacle_gridと同じ要領で横並びを強制する */
+        .st-key-fallen_grid div[data-testid="stHorizontalBlock"] {
+            display: flex !important;
+            flex-direction: row !important;
+            flex-wrap: nowrap !important;
+            gap: 4px !important;
+        }
+        .st-key-fallen_grid div[data-testid="stHorizontalBlock"] > div {
+            flex: 1 1 16.666% !important;
+            max-width: 16.666% !important;
+            min-width: 0px !important;
+        }
+        .st-key-fallen_grid div.stButton > button {
+            padding: 0px !important;
+            width: 100% !important;
+            height: auto !important;
+            aspect-ratio: 1 / 1 !important;
+            border-radius: 50% !important;
+            font-size: 13px !important;
+        }
         </style>
         """, unsafe_allow_html=True)
 
