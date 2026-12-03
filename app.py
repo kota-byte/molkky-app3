@@ -2452,6 +2452,10 @@ elif page == "🎯 投擲データ記録":
         dist = st.slider("距離 (m)", 3.0, 10.0, 3.5, 0.5, key="dist_slider")
         if target_coord_missing:
             st.caption("⚠️ このスキットルはマップに配置されていません。距離・障害物配置は手動で入力してください。")
+    else:
+        # ガシャ狙いには距離の概念が無い。以下のフラグメント関数（引数として
+        # distを受け取る）の呼び出し時にNameErrorにならないよう明示的にNoneにする
+        dist = None
 
     st.divider()
 
@@ -2512,271 +2516,280 @@ elif page == "🎯 投擲データ記録":
     # 倒れたスキットルを立て直すため「もう狙えない」扱いにするのは誤りで、
     # 実際の立て直し後の位置はカメラがpending_camera_coords経由で反映するのに
     # 任せる（カメラ運用を前提とした設計）
-    _is_multi_fallen = success_val == "ガシャ（複数本倒れた）"
-    if "fallen_selection" not in st.session_state:
-        st.session_state.fallen_selection = set()
-    if not is_opening_gasha:
-        st.session_state.fallen_selection.discard(target_no)
-    if success_val != st.session_state.get("last_success_val_for_fallen"):
-        st.session_state.last_success_val_for_fallen = success_val
-        if _is_multi_fallen:
-            st.session_state.fallen_selection = set(st.session_state.get("gasha_candidate_default", set()))
-        else:
+    @st.fragment
+    def _render_fallen_grid_and_save():
+        """タップのたびにページ全体を再実行すると（特にクラウド環境で）
+        反映が遅く感じられるため、グリッドと保存ボタンをst.fragmentで囲んで
+        このブロックだけの再実行に限定する。保存ボタンを押した時だけ最後に
+        明示的なst.rerun()（引数なし＝常にフルスクリプト再実行）が呼ばれ、
+        得点カードや投擲履歴など画面全体を通常通り更新する"""
+        _is_multi_fallen = success_val == "ガシャ（複数本倒れた）"
+        if "fallen_selection" not in st.session_state:
             st.session_state.fallen_selection = set()
-
-    def _toggle_fallen(n):
-        multi = st.session_state.get("result_radio") == "ガシャ（複数本倒れた）"
-        sel = st.session_state.fallen_selection
-        if n in sel:
-            sel.discard(n)
-        elif multi:
-            sel.add(n)
-        else:
-            st.session_state.fallen_selection = {n}
-
-    if success_val in ("得点あり失敗", "ガシャ（複数本倒れた）"):
-        st.caption("倒れたスキットル番号" + ("（複数選択可）" if _is_multi_fallen else ""))
-        with st.container(key="fallen_grid"):
-            for row_start in (0, 6):
-                cols = st.columns(6, gap="small")
-                for i in range(6):
-                    n = row_start + i + 1
-                    if not is_opening_gasha and n == target_no:
-                        cols[i].button("－", disabled=True, key=f"fallen_btn_{n}")
-                    else:
-                        is_sel = n in st.session_state.fallen_selection
-                        cols[i].button(
-                            f"✅{n}" if is_sel else f"{n}",
-                            key=f"fallen_btn_{n}", on_click=_toggle_fallen, args=(n,),
-                        )
-        fallen_numbers = sorted(st.session_state.fallen_selection)
-    else:
-        fallen_numbers = []
-
-    hit_no = fallen_numbers[0] if (success_val == "得点あり失敗" and fallen_numbers) else None
-    gasha_count = len(fallen_numbers) if _is_multi_fallen else None
-
-    _fallen_invalid = (
-        (success_val == "得点あり失敗" and not fallen_numbers)
-        or (_is_multi_fallen and len(fallen_numbers) < 2)
-    )
-    if _fallen_invalid:
-        st.caption(
-            "⚠️ 倒れたスキットル番号を選択してください"
-            + ("（ガシャは2本以上）" if _is_multi_fallen else "") + "。"
-        )
-
-    if st.button("記録を保存する", type="primary", use_container_width=True, disabled=_fallen_invalid):
-        is_success_val = {
-            "成功": 1, "得点あり失敗": 2, "ガシャ（複数本倒れた）": 3, "完全ミス": 0
-        }[success_val]
-        # 「ひとつ戻る」用に、変更を加える前の状態を控えておく
-        _exp = st.session_state.experiment
-        _partner = st.session_state.get('board_share_partner')
-        st.session_state['last_throw_undo'] = {
-            'player': st.session_state.current_player,
-            'my_score_game': ps['my_score_game'],
-            'my_miss_game': ps['my_miss_game'],
-            'my_total_score': ps['my_total_score'],
-            'game_message': ps['game_message'],
-            'obstacles': dict(st.session_state.obstacles),
-            'exp_throw_count': _exp['throw_count'],
-            'exp_my_bounce_count': _exp['my_bounce_count'],
-            'exp_miss_loss': _exp['miss_loss'],
-            'throw_log_id': None,
-            'prev_turn': _load_current_turn(_turn_identity()) if _partner else None,
-        }
         if not is_opening_gasha:
-            # 「ガシャ」（特定の1本を狙わない投擲）は、狙った番号・障害物配置という前提が
-            # 成り立たないため、距離別成功率の統計には使わずDBに保存しない
-            with db_conn.session as s:
-                _inserted_id = s.execute(text('''INSERT INTO throw_logs
-                             (dist, target_no, is_success, n, ne, e, se, s, sw, w, nw, player, timestamp, gasha_count)
-                             VALUES (:dist, :target_no, :is_success, :n, :ne, :e, :se, :s, :sw, :w, :nw, :player, :ts, :gasha_count)
-                             RETURNING id'''),
-                          {
-                              "dist": dist,
-                              "target_no": target_no,
-                              "is_success": is_success_val,
-                              "n": int(st.session_state.obstacles['n']),
-                              "ne": int(st.session_state.obstacles['ne']),
-                              "e": int(st.session_state.obstacles['e']),
-                              "se": int(st.session_state.obstacles['se']),
-                              "s": int(st.session_state.obstacles['s']),
-                              "sw": int(st.session_state.obstacles['sw']),
-                              "w": int(st.session_state.obstacles['w']),
-                              "nw": int(st.session_state.obstacles['nw']),
-                              "player": st.session_state.current_player,
-                              "ts": _now_jst().strftime("%Y-%m-%d %H:%M:%S"),
-                              "gasha_count": gasha_count,
-                          }).scalar()
-                s.commit()
-            st.session_state['last_throw_undo']['throw_log_id'] = _inserted_id
+            st.session_state.fallen_selection.discard(target_no)
+        if success_val != st.session_state.get("last_success_val_for_fallen"):
+            st.session_state.last_success_val_for_fallen = success_val
+            if _is_multi_fallen:
+                st.session_state.fallen_selection = set(st.session_state.get("gasha_candidate_default", set()))
+            else:
+                st.session_state.fallen_selection = set()
 
-        exp = st.session_state.experiment
+        def _toggle_fallen(n):
+            multi = st.session_state.get("result_radio") == "ガシャ（複数本倒れた）"
+            sel = st.session_state.fallen_selection
+            if n in sel:
+                sel.discard(n)
+            elif multi:
+                sel.add(n)
+            else:
+                st.session_state.fallen_selection = {n}
 
-        # 「記録を保存する」を押した段階＝投げる前（pending_camera_coordsをまだ
-        # 確定反映する前）のスキットル配置だけを、記録中かどうかに関わらず毎回
-        # skittle_save_snapshotsシートに残す（評価実験のthrow_logsは記録中だけに
-        # しか書かれないため、それとは別枠。この投擲の障害物判定もここまで
-        # ずっとこの「投げる前」の配置を前提に使ってきている）
-        _pre_throw_coords_json = _coords_json(st.session_state.skittle_m_coords)
-        append_skittle_save_snapshot({
-            "ユーザーID": st.session_state.current_player,
-            "タイムスタンプ": _now_jst().strftime("%Y-%m-%d %H:%M:%S"),
-            "試合番号": exp["match_number"],
-            "条件": exp["condition"],
-            "スキットル配置": _pre_throw_coords_json,
-        })
+        if success_val in ("得点あり失敗", "ガシャ（複数本倒れた）"):
+            st.caption("倒れたスキットル番号" + ("（複数選択可）" if _is_multi_fallen else ""))
+            with st.container(key="fallen_grid"):
+                for row_start in (0, 6):
+                    cols = st.columns(6, gap="small")
+                    for i in range(6):
+                        n = row_start + i + 1
+                        if not is_opening_gasha and n == target_no:
+                            cols[i].button("－", disabled=True, key=f"fallen_btn_{n}")
+                        else:
+                            is_sel = n in st.session_state.fallen_selection
+                            cols[i].button(
+                                f"✅{n}" if is_sel else f"{n}",
+                                key=f"fallen_btn_{n}", on_click=_toggle_fallen, args=(n,),
+                            )
+            fallen_numbers = sorted(st.session_state.fallen_selection)
+        else:
+            fallen_numbers = []
 
-        # この投擲の判定（障害物配置など）はここまで投げる前の盤面を前提に
-        # 使ってきたので、カメラが検知した新しい配置（pending_camera_coords）は
-        # ここで初めて確定反映する。これで盤面は「この投擲が終わった後」の
-        # 状態に進み、以降の画面（AI戦術提示シミュレーター含む）はこの新しい
-        # 配置を見ることになる
-        if st.session_state.get('pending_camera_coords') is not None:
-            st.session_state.skittle_m_coords = st.session_state.pending_camera_coords
-            st.session_state.pending_camera_coords = None
-            st.session_state.last_target_no_for_autofill = None
-            st.session_state['canvas_version'] = st.session_state.get('canvas_version', 0) + 1
+        hit_no = fallen_numbers[0] if (success_val == "得点あり失敗" and fallen_numbers) else None
+        gasha_count = len(fallen_numbers) if _is_multi_fallen else None
 
-        # 実験ログ：記録中（評価実験画面でスタートした状態）のみ、AIシミュレーター画面で
-        # 記録した投擲前スナップショットと今回の結果を合体してSheetsに追記する
-        if exp['recording']:
-            exp['throw_count'] += 1
-            snapshot = st.session_state.pending_throw_snapshot
-            post_coords_json = _coords_json(st.session_state.skittle_m_coords)
-            # アプリなし条件ではAIシミュレーター画面を使わないため、そちらで
-            # 取っていたsnapshot（my_score/opp_score等）が空のままのことがある
-            # （「📸 この状態を記録する」を押し忘れる、あるいはそもそも訪れない
-            # 運用だと特に起きやすい）。得点・連続ミスはこの画面自身が
-            # 持っている値（投げる前の状態そのもの）で確実に埋められるので、
-            # snapshot側が空の時だけこちらを使う
-            _snap_my_score = snapshot.get("my_score", "")
-            if _snap_my_score == "":
-                _snap_my_score = ps['my_score_game']
-            _snap_my_miss = snapshot.get("my_miss", "")
-            if _snap_my_miss == "":
-                _snap_my_miss = ps['my_miss_game']
-            _snap_opp_score = snapshot.get("opp_score", "")
-            _snap_opp_miss = snapshot.get("opp_miss", "")
-            if _snap_opp_score == "" and _partner:
-                _partner_live = _load_partner_score(_partner)
-                if _partner_live:
-                    _snap_opp_score, _snap_opp_miss = _partner_live
-            # スキットル配置も得点・連続ミスと同じ理由で空のことがある。
-            # こちらも上のappend_skittle_save_snapshotで使ったのと同じ
-            # 「投げる前」のライブな配置（_pre_throw_coords_json）があるので、
-            # snapshot側が空の時だけそれで埋める（"{}"のような空オブジェクトの
-            # JSON文字列もここでは「配置なし」と同じ扱いでよいので、素の文字列
-            # の長さだけで空かどうかを判定する）
-            _snap_coords_json = snapshot.get("skittle_coords_json", "")
-            if not _snap_coords_json or _snap_coords_json == "{}":
-                _snap_coords_json = _pre_throw_coords_json
-            append_throw_log({
+        _fallen_invalid = (
+            (success_val == "得点あり失敗" and not fallen_numbers)
+            or (_is_multi_fallen and len(fallen_numbers) < 2)
+        )
+        if _fallen_invalid:
+            st.caption(
+                "⚠️ 倒れたスキットル番号を選択してください"
+                + ("（ガシャは2本以上）" if _is_multi_fallen else "") + "。"
+            )
+
+        if st.button("記録を保存する", type="primary", use_container_width=True, disabled=_fallen_invalid):
+            is_success_val = {
+                "成功": 1, "得点あり失敗": 2, "ガシャ（複数本倒れた）": 3, "完全ミス": 0
+            }[success_val]
+            # 「ひとつ戻る」用に、変更を加える前の状態を控えておく
+            _exp = st.session_state.experiment
+            _partner = st.session_state.get('board_share_partner')
+            st.session_state['last_throw_undo'] = {
+                'player': st.session_state.current_player,
+                'my_score_game': ps['my_score_game'],
+                'my_miss_game': ps['my_miss_game'],
+                'my_total_score': ps['my_total_score'],
+                'game_message': ps['game_message'],
+                'obstacles': dict(st.session_state.obstacles),
+                'exp_throw_count': _exp['throw_count'],
+                'exp_my_bounce_count': _exp['my_bounce_count'],
+                'exp_miss_loss': _exp['miss_loss'],
+                'throw_log_id': None,
+                'prev_turn': _load_current_turn(_turn_identity()) if _partner else None,
+            }
+            if not is_opening_gasha:
+                # 「ガシャ」（特定の1本を狙わない投擲）は、狙った番号・障害物配置という前提が
+                # 成り立たないため、距離別成功率の統計には使わずDBに保存しない
+                with db_conn.session as s:
+                    _inserted_id = s.execute(text('''INSERT INTO throw_logs
+                                 (dist, target_no, is_success, n, ne, e, se, s, sw, w, nw, player, timestamp, gasha_count)
+                                 VALUES (:dist, :target_no, :is_success, :n, :ne, :e, :se, :s, :sw, :w, :nw, :player, :ts, :gasha_count)
+                                 RETURNING id'''),
+                              {
+                                  "dist": dist,
+                                  "target_no": target_no,
+                                  "is_success": is_success_val,
+                                  "n": int(st.session_state.obstacles['n']),
+                                  "ne": int(st.session_state.obstacles['ne']),
+                                  "e": int(st.session_state.obstacles['e']),
+                                  "se": int(st.session_state.obstacles['se']),
+                                  "s": int(st.session_state.obstacles['s']),
+                                  "sw": int(st.session_state.obstacles['sw']),
+                                  "w": int(st.session_state.obstacles['w']),
+                                  "nw": int(st.session_state.obstacles['nw']),
+                                  "player": st.session_state.current_player,
+                                  "ts": _now_jst().strftime("%Y-%m-%d %H:%M:%S"),
+                                  "gasha_count": gasha_count,
+                              }).scalar()
+                    s.commit()
+                st.session_state['last_throw_undo']['throw_log_id'] = _inserted_id
+
+            exp = st.session_state.experiment
+
+            # 「記録を保存する」を押した段階＝投げる前（pending_camera_coordsをまだ
+            # 確定反映する前）のスキットル配置だけを、記録中かどうかに関わらず毎回
+            # skittle_save_snapshotsシートに残す（評価実験のthrow_logsは記録中だけに
+            # しか書かれないため、それとは別枠。この投擲の障害物判定もここまで
+            # ずっとこの「投げる前」の配置を前提に使ってきている）
+            _pre_throw_coords_json = _coords_json(st.session_state.skittle_m_coords)
+            append_skittle_save_snapshot({
                 "ユーザーID": st.session_state.current_player,
+                "タイムスタンプ": _now_jst().strftime("%Y-%m-%d %H:%M:%S"),
                 "試合番号": exp["match_number"],
                 "条件": exp["condition"],
-                "何投目か": exp["throw_count"],
-                "自分の得点（投擲前）": _snap_my_score,
-                "相手の得点（投擲前）": _snap_opp_score,
-                "自分の連続ミス回数（投擲前）": _snap_my_miss,
-                "相手の連続ミス回数（投擲前）": _snap_opp_miss,
-                "AI1位スキットル番号": snapshot.get("ai_top1_num", ""),
-                "AI1位勝率": snapshot.get("ai_top1_prob", ""),
-                "AI2位スキットル番号": snapshot.get("ai_top2_num", ""),
-                "AI2位勝率": snapshot.get("ai_top2_prob", ""),
-                "AI3位スキットル番号": snapshot.get("ai_top3_num", ""),
-                "AI3位勝率": snapshot.get("ai_top3_prob", ""),
-                "実際に選んだスキットル番号": target_no,
-                "投擲結果": success_val,
-                "倒れたスキットル番号": (
-                    hit_no if success_val == "得点あり失敗" and hit_no
-                    # 区切りは「・」。カンマや半角スペース・スラッシュ区切りだと
-                    # Google Sheetsのvalue_input_option=USER_ENTEREDが数値
-                    # （"3,5,7"→357）や日付として誤解釈してしまうため避けている
-                    else "・".join(map(str, fallen_numbers)) if _is_multi_fallen and fallen_numbers
-                    else ""
-                ),
-                "スキットル配置": _snap_coords_json,
-                "タイムスタンプ": _now_jst().strftime("%Y-%m-%d %H:%M:%S"),
-                "スキットル配置（投擲後）": post_coords_json,
+                "スキットル配置": _pre_throw_coords_json,
             })
 
-        # 得点計算
-        if success_val == "成功":
-            ps['my_score_game'] += target_no
-            ps['my_miss_game'] = 0
-            if ps['my_score_game'] == 50:
-                if exp['recording']:
-                    # 得点をリセットする前（＝ちょうど50になった瞬間）に記録しないと
-                    # match_logsの「自分の最終得点」が0になってしまう
-                    _log_match_end("勝ち", notify_partner=True)
-                ps['my_total_score'] += 50
-                ps['my_score_game'] = 0
-                ps['my_miss_game'] = 0
-                ps['game_message'] = "🎉 50点ちょうど！このゲームクリア！次のゲームへ"
-            elif ps['my_score_game'] > 50:
-                ps['my_score_game'] = 25
-                if exp['recording']:
-                    exp['my_bounce_count'] += 1
-        elif success_val == "得点あり失敗":
-            if hit_no:
-                ps['my_score_game'] += hit_no
-                ps['my_miss_game'] = 0
-                if ps['my_score_game'] == 50:
-                    if exp['recording']:
-                        _log_match_end("勝ち", notify_partner=True)
-                    ps['my_total_score'] += 50
-                    ps['my_score_game'] = 0
-                    ps['my_miss_game'] = 0
-                    ps['game_message'] = "🎉 50点ちょうど！このゲームクリア！次のゲームへ"
-                elif ps['my_score_game'] > 50:
-                    ps['my_score_game'] = 25
-                    if exp['recording']:
-                        exp['my_bounce_count'] += 1
-        elif success_val == "ガシャ（複数本倒れた）":
-            if gasha_count:
-                ps['my_score_game'] += gasha_count
-                ps['my_miss_game'] = 0
-                if ps['my_score_game'] == 50:
-                    if exp['recording']:
-                        _log_match_end("勝ち", notify_partner=True)
-                    ps['my_total_score'] += 50
-                    ps['my_score_game'] = 0
-                    ps['my_miss_game'] = 0
-                    ps['game_message'] = "🎉 50点ちょうど！このゲームクリア！次のゲームへ"
-                elif ps['my_score_game'] > 50:
-                    ps['my_score_game'] = 25
-                    if exp['recording']:
-                        exp['my_bounce_count'] += 1
-        else:
-            ps['my_miss_game'] += 1
-            if ps['my_miss_game'] >= 3:
-                _final_score_before_loss = ps['my_score_game']
-                if exp['recording']:
-                    exp['miss_loss'] = True
-                    # リセットする前（＝3連続ミスが確定した瞬間）に記録しないと
-                    # match_logsの「自分の最終得点」が0になってしまう。相手にも
-                    # 通知し、相手側のポーリングで相手自身の「勝ち」も自動で
-                    # 記録されるようにする（自分が3連続ミスで負けた＝相手の勝ち）
-                    _log_match_end("負け", notify_partner=True, result_for_target="勝ち")
-                ps['my_total_score'] += _final_score_before_loss
-                ps['my_score_game'] = 0
-                ps['my_miss_game'] = 0
-                ps['game_message'] = "😢 3回連続ミス！このゲーム終了...次のゲームへ"
+            # この投擲の判定（障害物配置など）はここまで投げる前の盤面を前提に
+            # 使ってきたので、カメラが検知した新しい配置（pending_camera_coords）は
+            # ここで初めて確定反映する。これで盤面は「この投擲が終わった後」の
+            # 状態に進み、以降の画面（AI戦術提示シミュレーター含む）はこの新しい
+            # 配置を見ることになる
+            if st.session_state.get('pending_camera_coords') is not None:
+                st.session_state.skittle_m_coords = st.session_state.pending_camera_coords
+                st.session_state.pending_camera_coords = None
+                st.session_state.last_target_no_for_autofill = None
+                st.session_state['canvas_version'] = st.session_state.get('canvas_version', 0) + 1
 
-        for k in st.session_state.obstacles:
-            st.session_state.obstacles[k] = False
-        st.session_state.fallen_selection = set()
-        st.session_state.last_success_val_for_fallen = None
-        st.cache_data.clear()
-        _mark_score_dirty()
-        if _partner:
-            # 自分が投げ終わったので、次は相手の番にする
-            _set_current_turn(_turn_identity(), _partner)
-        st.toast("データを保存しました！", icon="✅")
-        st.rerun()
+            # 実験ログ：記録中（評価実験画面でスタートした状態）のみ、AIシミュレーター画面で
+            # 記録した投擲前スナップショットと今回の結果を合体してSheetsに追記する
+            if exp['recording']:
+                exp['throw_count'] += 1
+                snapshot = st.session_state.pending_throw_snapshot
+                post_coords_json = _coords_json(st.session_state.skittle_m_coords)
+                # アプリなし条件ではAIシミュレーター画面を使わないため、そちらで
+                # 取っていたsnapshot（my_score/opp_score等）が空のままのことがある
+                # （「📸 この状態を記録する」を押し忘れる、あるいはそもそも訪れない
+                # 運用だと特に起きやすい）。得点・連続ミスはこの画面自身が
+                # 持っている値（投げる前の状態そのもの）で確実に埋められるので、
+                # snapshot側が空の時だけこちらを使う
+                _snap_my_score = snapshot.get("my_score", "")
+                if _snap_my_score == "":
+                    _snap_my_score = ps['my_score_game']
+                _snap_my_miss = snapshot.get("my_miss", "")
+                if _snap_my_miss == "":
+                    _snap_my_miss = ps['my_miss_game']
+                _snap_opp_score = snapshot.get("opp_score", "")
+                _snap_opp_miss = snapshot.get("opp_miss", "")
+                if _snap_opp_score == "" and _partner:
+                    _partner_live = _load_partner_score(_partner)
+                    if _partner_live:
+                        _snap_opp_score, _snap_opp_miss = _partner_live
+                # スキットル配置も得点・連続ミスと同じ理由で空のことがある。
+                # こちらも上のappend_skittle_save_snapshotで使ったのと同じ
+                # 「投げる前」のライブな配置（_pre_throw_coords_json）があるので、
+                # snapshot側が空の時だけそれで埋める（"{}"のような空オブジェクトの
+                # JSON文字列もここでは「配置なし」と同じ扱いでよいので、素の文字列
+                # の長さだけで空かどうかを判定する）
+                _snap_coords_json = snapshot.get("skittle_coords_json", "")
+                if not _snap_coords_json or _snap_coords_json == "{}":
+                    _snap_coords_json = _pre_throw_coords_json
+                append_throw_log({
+                    "ユーザーID": st.session_state.current_player,
+                    "試合番号": exp["match_number"],
+                    "条件": exp["condition"],
+                    "何投目か": exp["throw_count"],
+                    "自分の得点（投擲前）": _snap_my_score,
+                    "相手の得点（投擲前）": _snap_opp_score,
+                    "自分の連続ミス回数（投擲前）": _snap_my_miss,
+                    "相手の連続ミス回数（投擲前）": _snap_opp_miss,
+                    "AI1位スキットル番号": snapshot.get("ai_top1_num", ""),
+                    "AI1位勝率": snapshot.get("ai_top1_prob", ""),
+                    "AI2位スキットル番号": snapshot.get("ai_top2_num", ""),
+                    "AI2位勝率": snapshot.get("ai_top2_prob", ""),
+                    "AI3位スキットル番号": snapshot.get("ai_top3_num", ""),
+                    "AI3位勝率": snapshot.get("ai_top3_prob", ""),
+                    "実際に選んだスキットル番号": target_no,
+                    "投擲結果": success_val,
+                    "倒れたスキットル番号": (
+                        hit_no if success_val == "得点あり失敗" and hit_no
+                        # 区切りは「・」。カンマや半角スペース・スラッシュ区切りだと
+                        # Google Sheetsのvalue_input_option=USER_ENTEREDが数値
+                        # （"3,5,7"→357）や日付として誤解釈してしまうため避けている
+                        else "・".join(map(str, fallen_numbers)) if _is_multi_fallen and fallen_numbers
+                        else ""
+                    ),
+                    "スキットル配置": _snap_coords_json,
+                    "タイムスタンプ": _now_jst().strftime("%Y-%m-%d %H:%M:%S"),
+                    "スキットル配置（投擲後）": post_coords_json,
+                })
+
+            # 得点計算
+            if success_val == "成功":
+                ps['my_score_game'] += target_no
+                ps['my_miss_game'] = 0
+                if ps['my_score_game'] == 50:
+                    if exp['recording']:
+                        # 得点をリセットする前（＝ちょうど50になった瞬間）に記録しないと
+                        # match_logsの「自分の最終得点」が0になってしまう
+                        _log_match_end("勝ち", notify_partner=True)
+                    ps['my_total_score'] += 50
+                    ps['my_score_game'] = 0
+                    ps['my_miss_game'] = 0
+                    ps['game_message'] = "🎉 50点ちょうど！このゲームクリア！次のゲームへ"
+                elif ps['my_score_game'] > 50:
+                    ps['my_score_game'] = 25
+                    if exp['recording']:
+                        exp['my_bounce_count'] += 1
+            elif success_val == "得点あり失敗":
+                if hit_no:
+                    ps['my_score_game'] += hit_no
+                    ps['my_miss_game'] = 0
+                    if ps['my_score_game'] == 50:
+                        if exp['recording']:
+                            _log_match_end("勝ち", notify_partner=True)
+                        ps['my_total_score'] += 50
+                        ps['my_score_game'] = 0
+                        ps['my_miss_game'] = 0
+                        ps['game_message'] = "🎉 50点ちょうど！このゲームクリア！次のゲームへ"
+                    elif ps['my_score_game'] > 50:
+                        ps['my_score_game'] = 25
+                        if exp['recording']:
+                            exp['my_bounce_count'] += 1
+            elif success_val == "ガシャ（複数本倒れた）":
+                if gasha_count:
+                    ps['my_score_game'] += gasha_count
+                    ps['my_miss_game'] = 0
+                    if ps['my_score_game'] == 50:
+                        if exp['recording']:
+                            _log_match_end("勝ち", notify_partner=True)
+                        ps['my_total_score'] += 50
+                        ps['my_score_game'] = 0
+                        ps['my_miss_game'] = 0
+                        ps['game_message'] = "🎉 50点ちょうど！このゲームクリア！次のゲームへ"
+                    elif ps['my_score_game'] > 50:
+                        ps['my_score_game'] = 25
+                        if exp['recording']:
+                            exp['my_bounce_count'] += 1
+            else:
+                ps['my_miss_game'] += 1
+                if ps['my_miss_game'] >= 3:
+                    _final_score_before_loss = ps['my_score_game']
+                    if exp['recording']:
+                        exp['miss_loss'] = True
+                        # リセットする前（＝3連続ミスが確定した瞬間）に記録しないと
+                        # match_logsの「自分の最終得点」が0になってしまう。相手にも
+                        # 通知し、相手側のポーリングで相手自身の「勝ち」も自動で
+                        # 記録されるようにする（自分が3連続ミスで負けた＝相手の勝ち）
+                        _log_match_end("負け", notify_partner=True, result_for_target="勝ち")
+                    ps['my_total_score'] += _final_score_before_loss
+                    ps['my_score_game'] = 0
+                    ps['my_miss_game'] = 0
+                    ps['game_message'] = "😢 3回連続ミス！このゲーム終了...次のゲームへ"
+
+            for k in st.session_state.obstacles:
+                st.session_state.obstacles[k] = False
+            st.session_state.fallen_selection = set()
+            st.session_state.last_success_val_for_fallen = None
+            st.cache_data.clear()
+            _mark_score_dirty()
+            if _partner:
+                # 自分が投げ終わったので、次は相手の番にする
+                _set_current_turn(_turn_identity(), _partner)
+            st.toast("データを保存しました！", icon="✅")
+            st.rerun()
+
+    _render_fallen_grid_and_save()
 
     st.subheader("📊 距離別の成功率実績")
 
