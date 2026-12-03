@@ -2422,7 +2422,7 @@ elif page == "🎯 投擲データ記録":
                 for k in st.session_state.obstacles:
                     st.session_state.obstacles[k] = bool(flags.get(k, 0))
                 _gasha_candidates, _ = _collateral_candidates(target_no, st.session_state.skittle_m_coords)
-                st.session_state["gasha_count_input"] = max(2, min(12, len(_gasha_candidates))) if _gasha_candidates else 2
+                st.session_state["gasha_candidate_default"] = set(_gasha_candidates)
             else:
                 target_coord_missing = True
 
@@ -2481,27 +2481,70 @@ elif page == "🎯 投擲データ記録":
     success_val = st.radio(
         "結果", result_options, horizontal=True,
         format_func=lambda v: _result_labels.get(v, v),
+        key="result_radio",
     )
-    if success_val == "得点あり失敗":
-        hit_no = st.selectbox("倒れたスキットル番号", list(range(1, 13)), filter_mode=None)
-    else:
-        hit_no = None
-    if success_val == "ガシャ（複数本倒れた）":
-        gasha_count = st.number_input("倒れた本数", min_value=2, max_value=12, value=2, step=1, key="gasha_count_input")
-        # +/-ボタンでの調整はJS側で値を直接書き換えるのでreadOnlyでも効く。
-        # キーボードでの直接入力だけを塞ぎたいので、selectboxのfilter_mode=None
-        # のような専用オプションが無いnumber_inputはこちらで対応する
-        components.html(
-            """<script>
-            const input = window.parent.document.querySelector('input[aria-label="倒れた本数"]');
-            if (input) { input.readOnly = true; }
-            </script>""",
-            height=0,
-        )
-    else:
-        gasha_count = None
 
-    if st.button("記録を保存する", type="primary", use_container_width=True):
+    # 「倒れたスキットル番号」入力：得点あり失敗は1本だけ、ガシャは複数選べる
+    # タップ式グリッド（旧：selectbox/number_input）。盤面データ
+    # （skittle_m_coords）はここでは一切更新しない――モルックは毎投擲前に
+    # 倒れたスキットルを立て直すため「もう狙えない」扱いにするのは誤りで、
+    # 実際の立て直し後の位置はカメラがpending_camera_coords経由で反映するのに
+    # 任せる（カメラ運用を前提とした設計）
+    _is_multi_fallen = success_val == "ガシャ（複数本倒れた）"
+    if "fallen_selection" not in st.session_state:
+        st.session_state.fallen_selection = set()
+    if not is_opening_gasha:
+        st.session_state.fallen_selection.discard(target_no)
+    if success_val != st.session_state.get("last_success_val_for_fallen"):
+        st.session_state.last_success_val_for_fallen = success_val
+        if _is_multi_fallen:
+            st.session_state.fallen_selection = set(st.session_state.get("gasha_candidate_default", set()))
+        else:
+            st.session_state.fallen_selection = set()
+
+    def _toggle_fallen(n):
+        multi = st.session_state.get("result_radio") == "ガシャ（複数本倒れた）"
+        sel = st.session_state.fallen_selection
+        if n in sel:
+            sel.discard(n)
+        elif multi:
+            sel.add(n)
+        else:
+            st.session_state.fallen_selection = {n}
+
+    if success_val in ("得点あり失敗", "ガシャ（複数本倒れた）"):
+        st.caption("倒れたスキットル番号" + ("（複数選択可）" if _is_multi_fallen else ""))
+        with st.container(key="fallen_grid"):
+            for row_start in (0, 6):
+                cols = st.columns(6, gap="small")
+                for i in range(6):
+                    n = row_start + i + 1
+                    if not is_opening_gasha and n == target_no:
+                        cols[i].button("－", disabled=True, key=f"fallen_btn_{n}")
+                    else:
+                        is_sel = n in st.session_state.fallen_selection
+                        cols[i].button(
+                            f"✅{n}" if is_sel else f"{n}",
+                            key=f"fallen_btn_{n}", on_click=_toggle_fallen, args=(n,),
+                        )
+        fallen_numbers = sorted(st.session_state.fallen_selection)
+    else:
+        fallen_numbers = []
+
+    hit_no = fallen_numbers[0] if (success_val == "得点あり失敗" and fallen_numbers) else None
+    gasha_count = len(fallen_numbers) if _is_multi_fallen else None
+
+    _fallen_invalid = (
+        (success_val == "得点あり失敗" and not fallen_numbers)
+        or (_is_multi_fallen and len(fallen_numbers) < 2)
+    )
+    if _fallen_invalid:
+        st.caption(
+            "⚠️ 倒れたスキットル番号を選択してください"
+            + ("（ガシャは2本以上）" if _is_multi_fallen else "") + "。"
+        )
+
+    if st.button("記録を保存する", type="primary", use_container_width=True, disabled=_fallen_invalid):
         is_success_val = {
             "成功": 1, "得点あり失敗": 2, "ガシャ（複数本倒れた）": 3, "完全ミス": 0
         }[success_val]
@@ -2625,7 +2668,14 @@ elif page == "🎯 投擲データ記録":
                 "AI3位勝率": snapshot.get("ai_top3_prob", ""),
                 "実際に選んだスキットル番号": target_no,
                 "投擲結果": success_val,
-                "倒れたスキットル番号": hit_no if success_val == "得点あり失敗" and hit_no else "",
+                "倒れたスキットル番号": (
+                    hit_no if success_val == "得点あり失敗" and hit_no
+                    # 区切りは「・」。カンマや半角スペース・スラッシュ区切りだと
+                    # Google Sheetsのvalue_input_option=USER_ENTEREDが数値
+                    # （"3,5,7"→357）や日付として誤解釈してしまうため避けている
+                    else "・".join(map(str, fallen_numbers)) if _is_multi_fallen and fallen_numbers
+                    else ""
+                ),
                 "スキットル配置": _snap_coords_json,
                 "タイムスタンプ": _now_jst().strftime("%Y-%m-%d %H:%M:%S"),
                 "スキットル配置（投擲後）": post_coords_json,
@@ -2696,6 +2746,8 @@ elif page == "🎯 投擲データ記録":
 
         for k in st.session_state.obstacles:
             st.session_state.obstacles[k] = False
+        st.session_state.fallen_selection = set()
+        st.session_state.last_success_val_for_fallen = None
         st.cache_data.clear()
         _mark_score_dirty()
         if _partner:
