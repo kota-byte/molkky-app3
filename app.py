@@ -1599,8 +1599,8 @@ def _reset_experiment_session():
     st.session_state.pending_throw_snapshot = {}
 
 def _reset_match_counters():
-    """試合番号・カウンターをリセットする。条件（あり/なし）は自動で
-    切り替えず、画面のラジオボタンで次の試合の条件を選んでもらう"""
+    """試合番号・カウンターをリセットする。次の試合の条件（あり/なし）は
+    自動で反転させる。ただしkotaだけは常に「アプリなし」に固定する"""
     exp = st.session_state.experiment
     exp["match_number"] += 1
     exp["throw_count"] = 0
@@ -1608,6 +1608,10 @@ def _reset_match_counters():
     exp["opp_bounce_count"] = 0
     exp["opp_score_prev"] = 0
     exp["miss_loss"] = False
+    if st.session_state.current_player == "kota":
+        exp["condition"] = "アプリなし"
+    else:
+        exp["condition"] = "アプリなし" if exp["condition"] == "アプリあり" else "アプリあり"
     st.session_state.pending_throw_snapshot = {}
 
 def _log_match_end(result, notify_partner=False, opp_final_score=None, result_for_target="負け"):
@@ -3116,11 +3120,15 @@ else:
                 s.commit()
 
     exp = st.session_state.experiment
+    _is_kota = st.session_state.current_player == "kota"
+    if _is_kota:
+        exp["condition"] = "アプリなし"
 
     exp["condition"] = st.radio(
         "条件", ["アプリあり", "アプリなし"], horizontal=True,
         index=0 if exp["condition"] == "アプリあり" else 1,
         key=f"exp_condition_radio_{exp['match_number']}",
+        disabled=_is_kota,
     )
     st.caption(f"🏐 試合 {exp['match_number']} ／ 投擲 {exp['throw_count']}回目")
 
