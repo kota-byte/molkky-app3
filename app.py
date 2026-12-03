@@ -476,6 +476,30 @@ def _collateral_candidates(target_num, coords_dict):
             weights.append((1.0 / (dist + 0.1)) * direction_mult)
     return candidates, weights
 
+# 「動いた＝倒れて立て直された」と判定する移動距離のしきい値。カメラの
+# 格子が0.1m単位であることを踏まえた仮の値で、_COLLATERAL_RADIUS_M同様
+# まだ実データでの検証はしていない
+_FALLEN_MOVE_THRESHOLD_M = 0.3
+
+def _moved_candidates(before, after):
+    """投擲前(before)と、カメラが検知した投擲後の立て直し後(after)の座標を
+    比較し、_FALLEN_MOVE_THRESHOLD_M以上動いた番号の集合を返す。狙った的
+    からの距離で「倒れたかもしれない」候補を推測する_collateral_candidates
+    の静的な予想より、実際にカメラが観測した移動そのものを使う方が正確な
+    はずなので、倒れたスキットル番号グリッドの初期選択（デフォルト）に使う"""
+    moved = set()
+    for n in range(1, 13):
+        b = before.get(n)
+        a = after.get(n)
+        if b is None and a is None:
+            continue
+        if b is None or a is None:
+            moved.add(n)
+            continue
+        if math.sqrt((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) >= _FALLEN_MOVE_THRESHOLD_M:
+            moved.add(n)
+    return moved
+
 def _expected_partial_hit_value(target_num, coords_dict):
     """pick_target/_greedy_valueのEV計算用に、「得点あり失敗・ガシャ」に
     なった場合に平均してどれだけ得点が見込めるかの期待値を返す
@@ -2530,10 +2554,28 @@ elif page == "🎯 投擲データ記録":
             st.session_state.fallen_selection.discard(target_no)
         if success_val != st.session_state.get("last_success_val_for_fallen"):
             st.session_state.last_success_val_for_fallen = success_val
+            # カメラがこの投擲後の立て直し済み座標をすでに検知していれば
+            # （pending_camera_coords。まだskittle_m_coordsには反映前）、
+            # 狙った的からの距離に基づく静的な予想(gasha_candidate_default)
+            # より、実際に動いた番号そのものを初期選択に使う方が正確
+            _pending_coords = st.session_state.get('pending_camera_coords')
+            _camera_moved = None
+            if _pending_coords is not None:
+                _camera_moved = _moved_candidates(st.session_state.skittle_m_coords, _pending_coords)
+                _camera_moved.discard(target_no)
             if _is_multi_fallen:
-                st.session_state.fallen_selection = set(st.session_state.get("gasha_candidate_default", set()))
+                if _camera_moved is not None:
+                    st.session_state.fallen_selection = set(_camera_moved)
+                    st.session_state.fallen_selection_source = "camera"
+                else:
+                    st.session_state.fallen_selection = set(st.session_state.get("gasha_candidate_default", set()))
+                    st.session_state.fallen_selection_source = "guess"
+            elif success_val == "得点あり失敗" and _camera_moved is not None and len(_camera_moved) == 1:
+                st.session_state.fallen_selection = set(_camera_moved)
+                st.session_state.fallen_selection_source = "camera"
             else:
                 st.session_state.fallen_selection = set()
+                st.session_state.fallen_selection_source = None
 
         def _toggle_fallen(n):
             multi = st.session_state.get("result_radio") == "ガシャ（複数本倒れた）"
@@ -2547,6 +2589,11 @@ elif page == "🎯 投擲データ記録":
 
         if success_val in ("得点あり失敗", "ガシャ（複数本倒れた）"):
             st.caption("倒れたスキットル番号" + ("（複数選択可）" if _is_multi_fallen else ""))
+            _sel_source = st.session_state.get("fallen_selection_source")
+            if _sel_source == "camera":
+                st.caption("📷 カメラの検知結果から自動選択済み。違っていればタップで直してください")
+            elif _sel_source == "guess":
+                st.caption("📍 カメラ未検知のため距離による推定を選択済み。必ず確認してください")
             with st.container(key="fallen_grid"):
                 for row_start in (0, 6):
                     cols = st.columns(6, gap="small")
