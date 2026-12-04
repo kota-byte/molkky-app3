@@ -2550,7 +2550,10 @@ elif page == "🎯 投擲データ記録":
         _is_multi_fallen = success_val == "ガシャ（複数本倒れた）"
         if "fallen_selection" not in st.session_state:
             st.session_state.fallen_selection = set()
-        if not is_opening_gasha:
+        if success_val == "得点あり失敗":
+            # 得点あり失敗は定義上「狙った的自体は倒れていない」ケースなので、
+            # 狙った番号自体は選択肢から除く。ガシャ（複数本倒れた）は狙った
+            # 的も含めて複数本倒れた場合があるため、ここでは除外しない
             st.session_state.fallen_selection.discard(target_no)
         if success_val != st.session_state.get("last_success_val_for_fallen"):
             st.session_state.last_success_val_for_fallen = success_val
@@ -2562,7 +2565,8 @@ elif page == "🎯 投擲データ記録":
             _camera_moved = None
             if _pending_coords is not None:
                 _camera_moved = _moved_candidates(st.session_state.skittle_m_coords, _pending_coords)
-                _camera_moved.discard(target_no)
+                if success_val == "得点あり失敗":
+                    _camera_moved.discard(target_no)
             if _is_multi_fallen:
                 if _camera_moved is not None:
                     st.session_state.fallen_selection = set(_camera_moved)
@@ -2599,7 +2603,7 @@ elif page == "🎯 投擲データ記録":
                     cols = st.columns(6, gap="small")
                     for i in range(6):
                         n = row_start + i + 1
-                        if not is_opening_gasha and n == target_no:
+                        if success_val == "得点あり失敗" and n == target_no:
                             cols[i].button("－", disabled=True, key=f"fallen_btn_{n}")
                         else:
                             is_sel = n in st.session_state.fallen_selection
