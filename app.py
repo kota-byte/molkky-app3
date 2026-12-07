@@ -1029,13 +1029,21 @@ def run_simulation(
 
             # 以降のターン（自分の評価対象の投擲の直後なので、次は相手の番から始まる）
             MAX_TURNS = 80
-            opp_states = [{"score": o["score"], "miss": o["miss"]} for o in opponents]
+            # aliveは3連続ミスで失格したかどうか。相手が2人以上いる場合、1人が
+            # 失格してもその相手だけがゲームから抜けるだけで、他の相手や自分
+            # との勝負は続く（全員が失格して初めて自分の勝ちになる）
+            opp_states = [{"score": o["score"], "miss": o["miss"], "alive": True} for o in opponents]
             turn_idx = 1  # 0=自分、1=相手1、2=相手2...
 
             for _ in range(MAX_TURNS):
                 active_now = [n for n, c in sim_coords.items() if c is not None]
                 if not active_now:
                     break
+
+                if turn_idx != 0 and not opp_states[turn_idx - 1]["alive"]:
+                    # 既に失格した相手の番はスキップする
+                    turn_idx = (turn_idx + 1) % (len(opponents) + 1)
+                    continue
 
                 if turn_idx == 0:
                     # 自分のターン
@@ -1098,8 +1106,13 @@ def run_simulation(
                     else:
                         opp["miss"] += 1
                         if opp["miss"] >= 3:
-                            win_count += 1
-                            break
+                            # この相手だけ失格。残りの相手が1人でもまだ
+                            # 生きていればゲームは続く。全員失格した時だけ
+                            # 自分の勝ちとする
+                            opp["alive"] = False
+                            if not any(o["alive"] for o in opp_states):
+                                win_count += 1
+                                break
 
                 # 次のターンへ（自分→相手1→相手2→...→自分→...）
                 turn_idx = (turn_idx + 1) % (len(opponents) + 1)
