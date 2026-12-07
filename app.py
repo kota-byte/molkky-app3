@@ -130,7 +130,8 @@ MATCH_LOG_COLUMNS = [
     "自分の最終得点", "相手の最終得点",
 ]
 SKITTLE_SNAPSHOT_COLUMNS = ["ユーザーID", "タイムスタンプ", "試合番号", "条件", "スキットル配置"]
-SKITTLE_SAVE_SNAPSHOT_COLUMNS = ["ユーザーID", "タイムスタンプ", "試合番号", "条件", "スキットル配置"]
+SKITTLE_SAVE_SNAPSHOT_COLUMNS = ["ユーザーID", "タイムスタンプ", "試合番号", "条件", "スキットル配置",
+                                  "カメラ投擲後配置", "選択元"]
 
 def _gsheets_log_error(context, e):
     import traceback
@@ -2657,13 +2658,19 @@ elif page == "🎯 投擲データ記録":
             # skittle_save_snapshotsシートに残す（評価実験のthrow_logsは記録中だけに
             # しか書かれないため、それとは別枠。この投擲の障害物判定もここまで
             # ずっとこの「投げる前」の配置を前提に使ってきている）
+            # カメラ投擲後配置・選択元は_COLLATERAL_RADIUS_M／_FALLEN_MOVE_THRESHOLD_Mの
+            # 検証用データ（まだ確定反映前のpending_camera_coordsをここで控えておく。
+            # 次のif文で確定反映されると消えてしまうため、ここで先に取っておく必要がある）
             _pre_throw_coords_json = _coords_json(st.session_state.skittle_m_coords)
+            _pending_coords_for_log = st.session_state.get('pending_camera_coords')
             append_skittle_save_snapshot({
                 "ユーザーID": st.session_state.current_player,
                 "タイムスタンプ": _now_jst().strftime("%Y-%m-%d %H:%M:%S"),
                 "試合番号": exp["match_number"],
                 "条件": exp["condition"],
                 "スキットル配置": _pre_throw_coords_json,
+                "カメラ投擲後配置": _coords_json(_pending_coords_for_log) if _pending_coords_for_log else "",
+                "選択元": st.session_state.get("fallen_selection_source") or "",
             })
 
             # この投擲の判定（障害物配置など）はここまで投げる前の盤面を前提に
