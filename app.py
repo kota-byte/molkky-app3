@@ -477,6 +477,12 @@ def _collateral_candidates(target_num, coords_dict):
             weights.append((1.0 / (dist + 0.1)) * direction_mult)
     return candidates, weights
 
+# ガシャ（2本以上倒れる方）で的自身も倒れた本数に混ざる時の重み。的は投げた
+# 本人からすれば距離0の最優先候補なので、他の候補と同じ式(1/(dist+0.1))に
+# dist=0を当てはめた値（方向補正は的自身には意味が無いため中立の1.0）。
+# _COLLATERAL_RADIUS_M同様、実データでの検証はまだできていない仮の値
+_TARGET_SELF_FALL_WEIGHT = 1.0 / 0.1
+
 # 「動いた＝倒れて立て直された」と判定する移動距離のしきい値。カメラの
 # 格子が0.1m単位であることを踏まえた仮の値で、_COLLATERAL_RADIUS_M同様
 # まだ実データでの検証はしていない
@@ -513,15 +519,21 @@ def _expected_partial_hit_value(target_num, coords_dict):
     ではなく単一の期待値（点数の期待値）に潰した上でEV計算に使うため、
     「部分成功でちょうど50に届く」ケースを厳密には区別できない近似で
     あることに注意（的を外れた場合の点数のブレ自体は小さいため実用上の
-    影響は限定的と考えている）"""
+    影響は限定的と考えている）。
+    なおガシャ（2本以上倒れる方）は的自身が倒れた本数に混ざることもある
+    （resolve_partial_hitと同じ想定）ため、本数の頭打ちmax_kは候補＋的
+    自身の数にする。gasha_value自体は番号ではなく本数だけで決まる値
+    なので、的を含めても単発ヒット側（single_hit_value、的は含まない）
+    には影響しない"""
     candidates, weights = _collateral_candidates(target_num, coords_dict)
     if not candidates:
         return 0.0
     total_w = sum(weights)
     single_hit_value = sum(c * w for c, w in zip(candidates, weights)) / total_w if total_w > 0 else 0.0
-    max_k = len(candidates)
+    n_neighbors = len(candidates)
+    max_k = n_neighbors + 1
     gasha_value = sum(min(k, max_k) * w for k, w in _GASHA_COUNT_WEIGHTS.items()) / _GASHA_COUNT_TOTAL_WEIGHT
-    gasha_prob = _gasha_prob_for_candidate_count(max_k)
+    gasha_prob = _gasha_prob_for_candidate_count(n_neighbors)
     return gasha_prob * gasha_value + (1 - gasha_prob) * single_hit_value
 
 def resolve_partial_hit(target_num, coords_dict, move_fn):
@@ -529,6 +541,10 @@ def resolve_partial_hit(target_num, coords_dict, move_fn):
     当たるか、複数本まとめて倒れる「ガシャ」（倒した本数が得点）になる
     かは、0.5m以内の候補数が多いほど起きやすいという実データの傾向に
     合わせて段階的に確率を変える。倒れたスキットルはmove_fnで移動させる。
+    ガシャ（2本以上倒れる方）は的自身も一緒に倒れることがある（的だけ
+    1本倒れるケースは既に「成功」側で扱っているため、ここで的を混ぜて
+    良いのは2本以上倒れるガシャの時だけ。単発の「得点あり失敗」側は
+    的自身が倒れたら「成功」と区別できなくなるため、的を含めない）。
     戻り値は加算すべき得点（候補が無ければ0）"""
     candidates, weights = _collateral_candidates(target_num, coords_dict)
     if not candidates:
@@ -540,7 +556,9 @@ def resolve_partial_hit(target_num, coords_dict, move_fn):
             list(_GASHA_COUNT_WEIGHTS.keys()),
             weights=list(_GASHA_COUNT_WEIGHTS.values()), k=1
         )[0]
-        fallen = _weighted_sample_without_replacement(candidates, weights, count)
+        gasha_candidates = candidates + [target_num]
+        gasha_weights = weights + [_TARGET_SELF_FALL_WEIGHT]
+        fallen = _weighted_sample_without_replacement(gasha_candidates, gasha_weights, count)
         for n in fallen:
             move_fn(coords_dict, n)
         return len(fallen)
