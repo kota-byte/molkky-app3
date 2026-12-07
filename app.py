@@ -2461,6 +2461,7 @@ elif page == "🎯 投擲データ記録":
     _autofill_key = (target_no, _current_coord)
     if _autofill_key != st.session_state.last_target_no_for_autofill:
         st.session_state.last_target_no_for_autofill = _autofill_key
+        _gasha_candidate_default = set()
         if not is_opening_gasha:
             if _current_coord is not None:
                 st.session_state["dist_slider"] = min(10.0, max(3.0, round(_current_coord[1] / 0.5) * 0.5))
@@ -2468,9 +2469,24 @@ elif page == "🎯 投擲データ記録":
                 for k in st.session_state.obstacles:
                     st.session_state.obstacles[k] = bool(flags.get(k, 0))
                 _gasha_candidates, _ = _collateral_candidates(target_no, st.session_state.skittle_m_coords)
-                st.session_state["gasha_candidate_default"] = set(_gasha_candidates)
+                _gasha_candidate_default = set(_gasha_candidates)
+                st.session_state["gasha_candidate_default"] = _gasha_candidate_default
             else:
                 target_coord_missing = True
+
+        # 新しい投擲（狙う番号が変わった）ごとに「倒れたスキットル」の選択もリセットする。
+        # カメラがこの投擲後の立て直し済み座標をすでに検知していれば
+        # （pending_camera_coords。まだskittle_m_coordsには反映前）、狙った的からの
+        # 距離に基づく静的な予想より、実際に動いた番号そのものを初期選択に使う方が
+        # 正確（これだけで狙った番号自体が動いていれば「成功」、他が混じっていれば
+        # 「ガシャ」まで自動で言い当てられる）
+        _pending_coords = st.session_state.get('pending_camera_coords')
+        if _pending_coords is not None:
+            st.session_state.fallen_selection = _moved_candidates(st.session_state.skittle_m_coords, _pending_coords)
+            st.session_state.fallen_selection_source = "camera" if st.session_state.fallen_selection else None
+        else:
+            st.session_state.fallen_selection = set(_gasha_candidate_default)
+            st.session_state.fallen_selection_source = "guess" if _gasha_candidate_default else None
 
     if not is_opening_gasha:
         dist = st.slider("距離 (m)", 3.0, 10.0, 3.5, 0.5, key="dist_slider")
@@ -2520,22 +2536,10 @@ elif page == "🎯 投擲データ記録":
 
     st.divider()
 
-    # 「ガシャ」狙いは特定の1本を狙っていないため「成功」は選べない
-    # （1本だけ倒れた場合は「得点あり失敗」で倒れた番号を記録する。内部的な
-    # 値は通常時と同じ「得点あり失敗」のまま、表示ラベルだけ変える）
-    result_options = (
-        ["得点あり失敗", "ガシャ（複数本倒れた）", "完全ミス"] if is_opening_gasha
-        else ["成功", "得点あり失敗", "ガシャ（複数本倒れた）", "完全ミス"]
-    )
-    _result_labels = {"得点あり失敗": "1本倒れた"} if is_opening_gasha else {}
-    success_val = st.radio(
-        "結果", result_options, horizontal=True,
-        format_func=lambda v: _result_labels.get(v, v),
-        key="result_radio",
-    )
-
-    # 「倒れたスキットル番号」入力：得点あり失敗は1本だけ、ガシャは複数選べる
-    # タップ式グリッド（旧：selectbox/number_input）。盤面データ
+    # 「結果」を別のラジオボタンで選ばせるのはやめ、「倒れたスキットル番号」の
+    # タップ選択だけから結果（成功/得点あり失敗/ガシャ/完全ミス）を自動判定する。
+    # 0本選択＝完全ミス、狙った番号1本だけ＝成功、狙った番号以外の1本だけ＝
+    # その番号がhit_noの得点あり失敗、2本以上＝ガシャ（本数が得点）。盤面データ
     # （skittle_m_coords）はここでは一切更新しない――モルックは毎投擲前に
     # 倒れたスキットルを立て直すため「もう狙えない」扱いにするのは誤りで、
     # 実際の立て直し後の位置はカメラがpending_camera_coords経由で反映するのに
@@ -2547,88 +2551,59 @@ elif page == "🎯 投擲データ記録":
         このブロックだけの再実行に限定する。保存ボタンを押した時だけ最後に
         明示的なst.rerun()（引数なし＝常にフルスクリプト再実行）が呼ばれ、
         得点カードや投擲履歴など画面全体を通常通り更新する"""
-        _is_multi_fallen = success_val == "ガシャ（複数本倒れた）"
         if "fallen_selection" not in st.session_state:
             st.session_state.fallen_selection = set()
-        if success_val == "得点あり失敗":
-            # 得点あり失敗は定義上「狙った的自体は倒れていない」ケースなので、
-            # 狙った番号自体は選択肢から除く。ガシャ（複数本倒れた）は狙った
-            # 的も含めて複数本倒れた場合があるため、ここでは除外しない
-            st.session_state.fallen_selection.discard(target_no)
-        if success_val != st.session_state.get("last_success_val_for_fallen"):
-            st.session_state.last_success_val_for_fallen = success_val
-            # カメラがこの投擲後の立て直し済み座標をすでに検知していれば
-            # （pending_camera_coords。まだskittle_m_coordsには反映前）、
-            # 狙った的からの距離に基づく静的な予想(gasha_candidate_default)
-            # より、実際に動いた番号そのものを初期選択に使う方が正確
-            _pending_coords = st.session_state.get('pending_camera_coords')
-            _camera_moved = None
-            if _pending_coords is not None:
-                _camera_moved = _moved_candidates(st.session_state.skittle_m_coords, _pending_coords)
-                if success_val == "得点あり失敗":
-                    _camera_moved.discard(target_no)
-            if _is_multi_fallen:
-                if _camera_moved is not None:
-                    st.session_state.fallen_selection = set(_camera_moved)
-                    st.session_state.fallen_selection_source = "camera"
-                else:
-                    st.session_state.fallen_selection = set(st.session_state.get("gasha_candidate_default", set()))
-                    st.session_state.fallen_selection_source = "guess"
-            elif success_val == "得点あり失敗" and _camera_moved is not None and len(_camera_moved) == 1:
-                st.session_state.fallen_selection = set(_camera_moved)
-                st.session_state.fallen_selection_source = "camera"
-            else:
-                st.session_state.fallen_selection = set()
-                st.session_state.fallen_selection_source = None
 
         def _toggle_fallen(n):
-            multi = st.session_state.get("result_radio") == "ガシャ（複数本倒れた）"
             sel = st.session_state.fallen_selection
             if n in sel:
                 sel.discard(n)
-            elif multi:
-                sel.add(n)
             else:
-                st.session_state.fallen_selection = {n}
+                sel.add(n)
 
-        if success_val in ("得点あり失敗", "ガシャ（複数本倒れた）"):
-            st.caption("倒れたスキットル番号" + ("（複数選択可）" if _is_multi_fallen else ""))
-            _sel_source = st.session_state.get("fallen_selection_source")
-            if _sel_source == "camera":
-                st.caption("📷 カメラの検知結果から自動選択済み。違っていればタップで直してください")
-            elif _sel_source == "guess":
-                st.caption("📍 カメラ未検知のため距離による推定を選択済み。必ず確認してください")
-            with st.container(key="fallen_grid"):
-                for row_start in (0, 6):
-                    cols = st.columns(6, gap="small")
-                    for i in range(6):
-                        n = row_start + i + 1
-                        if success_val == "得点あり失敗" and n == target_no:
-                            cols[i].button("－", disabled=True, key=f"fallen_btn_{n}")
-                        else:
-                            is_sel = n in st.session_state.fallen_selection
-                            cols[i].button(
-                                f"✅{n}" if is_sel else f"{n}",
-                                key=f"fallen_btn_{n}", on_click=_toggle_fallen, args=(n,),
-                            )
-            fallen_numbers = sorted(st.session_state.fallen_selection)
+        st.caption("倒れたスキットル番号（倒れていなければ何も選ばない）")
+        _sel_source = st.session_state.get("fallen_selection_source")
+        if _sel_source == "camera":
+            st.caption("📷 カメラの検知結果から自動選択済み。違っていればタップで直してください")
+        elif _sel_source == "guess":
+            st.caption("📍 カメラ未検知のため距離による推定を選択済み。必ず確認してください")
+        with st.container(key="fallen_grid"):
+            for row_start in (0, 6):
+                cols = st.columns(6, gap="small")
+                for i in range(6):
+                    n = row_start + i + 1
+                    is_sel = n in st.session_state.fallen_selection
+                    cols[i].button(
+                        f"✅{n}" if is_sel else f"{n}",
+                        key=f"fallen_btn_{n}", on_click=_toggle_fallen, args=(n,),
+                    )
+        fallen_numbers = sorted(st.session_state.fallen_selection)
+
+        # 選んだ番号の組み合わせから結果を自動判定する
+        if not fallen_numbers:
+            success_val = "完全ミス"
+        elif not is_opening_gasha and fallen_numbers == [target_no]:
+            success_val = "成功"
+        elif len(fallen_numbers) == 1:
+            success_val = "得点あり失敗"
         else:
-            fallen_numbers = []
-
-        hit_no = fallen_numbers[0] if (success_val == "得点あり失敗" and fallen_numbers) else None
+            success_val = "ガシャ（複数本倒れた）"
+        _is_multi_fallen = success_val == "ガシャ（複数本倒れた）"
+        hit_no = fallen_numbers[0] if success_val == "得点あり失敗" else None
         gasha_count = len(fallen_numbers) if _is_multi_fallen else None
 
-        _fallen_invalid = (
-            (success_val == "得点あり失敗" and not fallen_numbers)
-            or (_is_multi_fallen and len(fallen_numbers) < 2)
-        )
-        if _fallen_invalid:
-            st.caption(
-                "⚠️ 倒れたスキットル番号を選択してください"
-                + ("（ガシャは2本以上）" if _is_multi_fallen else "") + "。"
-            )
+        # 「ガシャ」狙い（開幕ガシャ）は特定の1本を狙っていないため「成功」は
+        # 無く、1本だけ倒れた場合の表示ラベルだけ「1本倒れた」に変える
+        # （内部的な値は通常時と同じ「得点あり失敗」のまま）
+        _status_text = {
+            "成功": f"✅ 成功（{target_no}番）",
+            "得点あり失敗": (f"☆ 1本倒れた（{hit_no}番）" if is_opening_gasha else f"△ 得点あり失敗（{hit_no}番）"),
+            "ガシャ（複数本倒れた）": f"☆ ガシャ（{gasha_count}本倒れた）",
+            "完全ミス": "× 完全ミス",
+        }[success_val]
+        st.caption(f"記録する結果: {_status_text}")
 
-        if st.button("記録を保存する", type="primary", use_container_width=True, disabled=_fallen_invalid):
+        if st.button("記録を保存する", type="primary", use_container_width=True):
             is_success_val = {
                 "成功": 1, "得点あり失敗": 2, "ガシャ（複数本倒れた）": 3, "完全ミス": 0
             }[success_val]
@@ -2831,7 +2806,7 @@ elif page == "🎯 投擲データ記録":
             for k in st.session_state.obstacles:
                 st.session_state.obstacles[k] = False
             st.session_state.fallen_selection = set()
-            st.session_state.last_success_val_for_fallen = None
+            st.session_state.fallen_selection_source = None
             st.cache_data.clear()
             _mark_score_dirty()
             if _partner:
