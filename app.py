@@ -2730,10 +2730,34 @@ elif page == "🎯 投擲データ記録":
             # 状態に進み、以降の画面（AI戦術提示シミュレーター含む）はこの新しい
             # 配置を見ることになる
             if st.session_state.get('pending_camera_coords') is not None:
-                st.session_state.skittle_m_coords = st.session_state.pending_camera_coords
+                # カメラの検知結果は「倒れた（＝チェックを入れた）番号」だけ反映する。
+                # 倒れていない番号までカメラの言う位置で丸ごと上書きすると、誤検知
+                # （番号の見間違い等）で全画面表示から手動で直した配置が、次にカメラが
+                # 検知するたびに元の誤った状態へ戻ってしまう。倒れていない番号は
+                # 動いていないはずなので、アプリが今持っている値（手動修正済みかも
+                # しれない）を優先してそのまま残す
+                _pending = st.session_state.pending_camera_coords
+                _new_coords = dict(st.session_state.skittle_m_coords)
+                for _n in fallen_numbers:
+                    _new_coords[_n] = _pending.get(_n)
+                st.session_state.skittle_m_coords = _new_coords
                 st.session_state.pending_camera_coords = None
                 st.session_state.last_target_no_for_autofill = None
                 st.session_state['canvas_version'] = st.session_state.get('canvas_version', 0) + 1
+                _mark_skittle_layout_dirty()
+            elif fallen_numbers:
+                # カメラが検知できていない時は、ここまでの「倒れたスキットル」の
+                # 選択（タップ）で既にどれが倒れたかはわかっているので、わざわざ
+                # もう一度全画面で配置をやり直させるのではなく、倒れた番号だけを
+                # 「位置不明（None）」にする。立っていたままの他の番号はそのまま
+                # 引き継がれるので、次に全画面で直す時はこの番号だけ置き直せばよい
+                _new_coords = dict(st.session_state.skittle_m_coords)
+                for _n in fallen_numbers:
+                    _new_coords[_n] = None
+                st.session_state.skittle_m_coords = _new_coords
+                st.session_state.last_target_no_for_autofill = None
+                st.session_state['canvas_version'] = st.session_state.get('canvas_version', 0) + 1
+                _mark_skittle_layout_dirty()
 
             # 実験ログ：記録中（評価実験画面でスタートした状態）のみ、AIシミュレーター画面で
             # 記録した投擲前スナップショットと今回の結果を合体してSheetsに追記する
