@@ -2515,32 +2515,30 @@ elif page == "🎯 投擲データ記録":
     _autofill_key = (target_no, _current_coord)
     if _autofill_key != st.session_state.last_target_no_for_autofill:
         st.session_state.last_target_no_for_autofill = _autofill_key
-        _gasha_candidate_default = set()
         if not is_opening_gasha:
             if _current_coord is not None:
                 st.session_state["dist_slider"] = min(10.0, max(3.0, round(_current_coord[1] / 0.5) * 0.5))
                 flags = get_obstacle_flags(target_no, st.session_state.skittle_m_coords)
                 for k in st.session_state.obstacles:
                     st.session_state.obstacles[k] = bool(flags.get(k, 0))
-                _gasha_candidates, _ = _collateral_candidates(target_no, st.session_state.skittle_m_coords)
-                _gasha_candidate_default = set(_gasha_candidates)
-                st.session_state["gasha_candidate_default"] = _gasha_candidate_default
             else:
                 target_coord_missing = True
 
         # 新しい投擲（狙う番号が変わった）ごとに「倒れたスキットル」の選択もリセットする。
         # カメラがこの投擲後の立て直し済み座標をすでに検知していれば
-        # （pending_camera_coords。まだskittle_m_coordsには反映前）、狙った的からの
-        # 距離に基づく静的な予想より、実際に動いた番号そのものを初期選択に使う方が
-        # 正確（これだけで狙った番号自体が動いていれば「成功」、他が混じっていれば
-        # 「ガシャ」まで自動で言い当てられる）
+        # （pending_camera_coords。まだskittle_m_coordsには反映前）、実際に動いた
+        # 番号そのものを初期選択に使う（これだけで狙った番号自体が動いていれば
+        # 「成功」、他が混じっていれば「ガシャ」まで自動で言い当てられる）。
+        # カメラがまだ検知していない場合は、狙った的からの距離だけの推定
+        # （_collateral_candidates）は密集した盤面だと倒れていない番号まで
+        # 広く選んでしまい手直しが手間なので、何も選ばない状態から始める
         _pending_coords = st.session_state.get('pending_camera_coords')
         if _pending_coords is not None:
             st.session_state.fallen_selection = _moved_candidates(st.session_state.skittle_m_coords, _pending_coords)
             st.session_state.fallen_selection_source = "camera" if st.session_state.fallen_selection else None
         else:
-            st.session_state.fallen_selection = set(_gasha_candidate_default)
-            st.session_state.fallen_selection_source = "guess" if _gasha_candidate_default else None
+            st.session_state.fallen_selection = set()
+            st.session_state.fallen_selection_source = None
 
     if not is_opening_gasha:
         dist = st.slider("距離 (m)", 3.0, 10.0, 3.5, 0.5, key="dist_slider")
