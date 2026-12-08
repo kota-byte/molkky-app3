@@ -1554,7 +1554,13 @@ def _opponent1_inputs(opp):
             new_opp_score = st.session_state.opponents[0]["score"]
             if new_opp_score == 25 and exp["opp_score_prev"] > 25:
                 exp["opp_bounce_count"] += 1
-            exp["opp_score_prev"] = new_opp_score
+            if new_opp_score != exp["opp_score_prev"]:
+                exp["opp_score_prev"] = new_opp_score
+                # ここは@st.fragment(run_every=5)内（スライダー操作もフラグメント単体の
+                # 再実行になる）なので、メインスクリプト冒頭の保存チェックを素通りする。
+                # _reset_match_counters()と同じ理由でここでも明示的に保存しておく
+                _save_experiment_state(st.session_state.current_player, exp)
+                st.session_state._experiment_last_saved = dict(exp)
     with col2:
         st.session_state.opponents[0]["miss"] = st.radio(
             "相手1の連続ミス回数", [0, 1, 2], horizontal=True,
@@ -1675,6 +1681,16 @@ def _reset_match_counters():
     else:
         exp["condition"] = "アプリなし" if exp["condition"] == "アプリあり" else "アプリあり"
     st.session_state.pending_throw_snapshot = {}
+    # ここは@st.fragment(run_every=5)の_poll_skittle_layout_from_camera()
+    # （相手の試合終了通知を検知した場合）からも呼ばれる。フラグメント単体の
+    # 再実行はメインスクリプト冒頭の保存チェック（experiment != _experiment_last_saved
+    # の時だけDBに保存）を素通りするため、ここで保存しておかないとメモリ上だけの
+    # リセットになり、次の通常の（フルスクリプトの）再実行が来る前にアプリが
+    # 再起動・セッション切断した場合、リセット前の古い値がDBから復元されてしまう
+    # （実際に match_logs の試合番号15の2行で、2試合分のカウンタが混ざって
+    # 記録される事故として発覚した）
+    _save_experiment_state(st.session_state.current_player, exp)
+    st.session_state._experiment_last_saved = dict(exp)
 
 def _log_match_end(result, notify_partner=False, opp_final_score=None, result_for_target="負け"):
     """試合の結果をmatch_logsに記録する。notify_partner=True（＝50点到達の
@@ -3326,6 +3342,14 @@ else:
         with col_stop:
             if st.button("⏹ 記録終了", use_container_width=True):
                 exp["recording"] = False
+                # 「🏁 試合終了」を経ずにここで記録を止めた場合（_log_match_end内の
+                # _reset_match_counters()が呼ばれていない）、投擲数・25点戻り回数
+                # などがその試合の値のまま残ってしまうため、ここでも0に戻す
+                exp["throw_count"] = 0
+                exp["my_bounce_count"] = 0
+                exp["opp_bounce_count"] = 0
+                exp["opp_score_prev"] = 0
+                exp["miss_loss"] = False
                 st.rerun()
 
     st.divider()
