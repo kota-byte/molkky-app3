@@ -10,7 +10,7 @@ from streamlit_drawable_canvas import st_canvas
 import streamlit.components.v1 as components
 import gspread
 from google.oauth2.service_account import Credentials
-from sim_engine import run_simulation, get_obstacle_flags, _moved_candidates
+from sim_engine import run_simulation, get_obstacle_flags, _moved_candidates, get_candidate_rates
 
 _JST = timezone(timedelta(hours=9))
 
@@ -2333,6 +2333,10 @@ elif page == "🤖 AI戦術提示シミュレーター":
                         )
 
                     top3 = sorted(results.items(), key=lambda x: x[1], reverse=True)[:3] if results else []
+                    top3_rates = {
+                        num: get_candidate_rates(num, st.session_state.skittle_m_coords, df)
+                        for num, _ in top3
+                    }
 
                     if exp_recording:
                         snapshot = {
@@ -2354,16 +2358,19 @@ elif page == "🤖 AI戦術提示シミュレーター":
                         # 結果をsession_stateに控えておく。そうしないと
                         # 画面1・3へ移ってまた画面2に戻ってきた時、ボタンを
                         # 押していないこのスクリプト実行ではTOP3が消えてしまう
-                        st.session_state.sim_top3_result = top3
+                        st.session_state.sim_top3_result = [
+                            (num, prob, *top3_rates[num]) for num, prob in top3
+                        ]
 
         if st.session_state.get('sim_top3_result') and not _no_app_mode:
             st.subheader("🏆 推奨スキットル TOP3")
-            for rank, (num, prob) in enumerate(st.session_state.sim_top3_result, 1):
+            for rank, (num, prob, hit_rate, score_rate) in enumerate(st.session_state.sim_top3_result, 1):
                 st.metric(
                     label=f"{rank}位：{num}番スキットル",
                     value=f"{prob*100:.1f}%",
                     help=f"このスキットルを狙った場合の勝利確率"
                 )
+                st.caption(f"的中率 {hit_rate*100:.1f}%　・　得点が入る確率 {score_rate*100:.1f}%")
 
 # ==========================================
 # 画面3：📋 評価実験

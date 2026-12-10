@@ -469,6 +469,19 @@ def get_success_rate(dist, obstacle_flags, df, close_count=0, near_count=0, pers
 
     return base
 
+def get_candidate_rates(target_num, coords_dict, df):
+    """画面2のTOP3表示用に、target_numを狙った場合の的中率（ちょうど
+    その的だけ倒れる確率）と、得点が入る確率（的中に加えて得点あり失敗・
+    ガシャも含む、完全ミスにならない確率）を、シミュレーションを回さず
+    現在の盤面1回分の幾何情報だけから計算する。勝利確率（run_simulationの
+    試合全体の推定）とは別の軽量な補助値"""
+    obs, close_count, near_count = get_obstacle_info(target_num, coords_dict)
+    d = round(coords_dict[target_num][1] / 0.5) * 0.5
+    d = max(3.0, min(10.0, d))
+    rate = get_success_rate(d, obs, df, close_count, near_count)
+    other_rate = _other_rate_for(sum(obs.values()))
+    return rate, min(1.0, rate + other_rate)
+
 def _non_bust_candidates(score, candidates):
     """実際の試合では、安全な（当てても50点を超えない）的がある限り、わざわざ
     バーストする的を自分から狙う選手はいない（バーストは「狙った的を外して
