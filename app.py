@@ -697,6 +697,15 @@ def _non_bust_candidates(score, candidates):
     safe = [n for n in candidates if score + n <= 50]
     return safe if safe else candidates
 
+def _closeness(score, n):
+    """的nを当てた時の50点への近さ（0が一番近い）。_get_shortlist・
+    _greedy_value・pick_targetの3箇所で同じ式をクロージャとして定義し直して
+    いたが、_greedy_valueは387万回呼ばれる超ホットパスで、しかも
+    depth>=1（再帰の途中）の時はこのクロージャを定義しても一度も使わずに
+    捨てていた（プロファイルで判明）。トップレベル関数にしてscoreを引数で
+    渡すことで、使われない時はクロージャ自体を作らずに済む"""
+    return abs(score + n - 50) if score + n <= 50 else abs(score + n - 25 - 50)
+
 def run_simulation(
     my_score, my_miss, opponents,
     skittle_coords, df,
@@ -836,13 +845,14 @@ def run_simulation(
 
         shortlist = _get_shortlist(score, active_now, active_tuple, shortlist_size)
 
-        def closeness_of(n):
-            return abs(score + n - 50) if score + n <= 50 else abs(score + n - 25 - 50)
-
         if depth <= 0:
+            # closeness_of(n)をここだけの内側関数として毎回定義し直すと、
+            # depth>=1（再帰の途中）の呼び出しでは一度も使わずに捨てる
+            # クロージャを387万回分作ることになる（プロファイルで判明）ため、
+            # トップレベルの_closenessをこのif節の中だけで直接呼ぶ
             best = -1.0
             for n in shortlist:
-                c = get_rate_for(n, coords_dict, personalize) / (1 + closeness_of(n))
+                c = get_rate_for(n, coords_dict, personalize) / (1 + _closeness(score, n))
                 if c > best:
                     best = c
             greedy_memo[memo_key] = best
@@ -904,7 +914,7 @@ def run_simulation(
         greedy_memo[memo_key] = best
         return best
 
-    def pick_target(score, active_now, coords_dict, shortlist_size=8, personalize=True, miss_count=0):
+    def pick_target(score, active_now, coords_dict, shortlist_size=8, personalize=True, miss_count=0, active_tuple=None):
         """1手先読みで番号を選ぶ。候補ごとに「成功した場合」「得点あり失敗・
         ガシャで部分的に点が入った場合」「完全に外した場合」それぞれの次局面の
         だいたいの良さ（_greedy_value、先読み無し）を見積もり、それぞれの
@@ -921,8 +931,11 @@ def run_simulation(
         戻り値は (選んだ番号, その成功率)"""
         # active_now（盤上にある的の番号）はこの呼び出し・再帰全体を通して
         # 変わらないので、ソート済みタプルを1回だけ作って_greedy_valueに渡す
-        # （_greedy_value内で毎回ソートし直すのを避けるため）
-        active_tuple = tuple(sorted(active_now))
+        # （_greedy_value内で毎回ソートし直すのを避けるため）。呼び出し元
+        # （run_simulationの試行ループ）側で既に作って使い回している場合は
+        # それをそのまま使い、再計算しない
+        if active_tuple is None:
+            active_tuple = tuple(sorted(active_now))
         shortlist = _get_shortlist(score, active_now, active_tuple, shortlist_size)
         # 外した場合の評価値はどの候補を選んでも同じ（スコア・盤面が
         # 変わらないため）なので、候補ループの外で1回だけ計算する
@@ -997,6 +1010,15 @@ def run_simulation(
     _pristine_partial_hit_cache = dict(partial_hit_cache)
     _pristine_flag_count_cache = dict(flag_count_cache)
 
+    # 盤上にある的の番号集合（active_now）は、的が倒れても盤から消えずに
+    # 移動するだけ（move_skittle参照）なので、run_simulation全体を通して
+    # base_active.keys()と常に同じ集合になる。以前は試行ごと・ターンごとに
+    # sim_coords.items()を毎回全走査して作り直していたが、集合自体は
+    # 常に同じなので1回だけ作って使い回す（active_tupleもソートし直さず
+    # 併せて使い回す）
+    active_now = list(base_active.keys())
+    active_tuple = tuple(sorted(active_now))
+
     # 安全な（当てても50点を超えない）的が1本でもあれば、バースト確定の的は
     # そもそも推薦候補にしない（_non_bust_candidatesの説明の通り、実際の
     # 試合でわざわざ狙う選手はいないため）。全部バーストする状況だけは
@@ -1060,10 +1082,6 @@ def run_simulation(
             turn_idx = 1  # 0=自分、1=相手1、2=相手2...
 
             for _ in range(MAX_TURNS):
-                active_now = [n for n, c in sim_coords.items() if c is not None]
-                if not active_now:
-                    break
-
                 if turn_idx != 0 and not opp_states[turn_idx - 1]["alive"]:
                     # 既に失格した相手の番はスキップする
                     turn_idx = (turn_idx + 1) % (len(opponents) + 1)
@@ -1071,7 +1089,7 @@ def run_simulation(
 
                 if turn_idx == 0:
                     # 自分のターン
-                    best, rate2 = pick_target(ms, active_now, sim_coords, miss_count=mm)
+                    best, rate2 = pick_target(ms, active_now, sim_coords, miss_count=mm, active_tuple=active_tuple)
                     other_rate2 = _other_rate_for(get_flag_count_for(best, sim_coords))
 
                     r2 = random.random()
@@ -1106,7 +1124,7 @@ def run_simulation(
                     # （対戦相手の強さがログイン中プレイヤー自身の癖に
                     # 引きずられて人によって変わってしまうのはおかしいため）
                     opp = opp_states[turn_idx - 1]
-                    opp_target, opp_rate = pick_target(opp["score"], active_now, sim_coords, personalize=False, miss_count=opp["miss"])
+                    opp_target, opp_rate = pick_target(opp["score"], active_now, sim_coords, personalize=False, miss_count=opp["miss"], active_tuple=active_tuple)
                     other_rate3 = _other_rate_for(get_flag_count_for(opp_target, sim_coords))
 
                     r3 = random.random()
