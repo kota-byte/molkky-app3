@@ -2365,12 +2365,18 @@ elif page == "🤖 AI戦術提示シミュレーター":
         if st.session_state.get('sim_top3_result') and not _no_app_mode:
             st.subheader("🏆 推奨スキットル TOP3")
             for rank, (num, prob, hit_rate, score_rate) in enumerate(st.session_state.sim_top3_result, 1):
-                st.metric(
-                    label=f"{rank}位：{num}番スキットル",
-                    value=f"{prob*100:.1f}%",
-                    help=f"このスキットルを狙った場合の勝利確率"
+                st.markdown(
+                    f'''
+                    <div title="このスキットルを狙った場合の勝利確率"
+                         style="background:#FFFFFF;border:2px solid #FF6B35;
+                                border-radius:14px;padding:10px 14px;margin-bottom:1rem;">
+                        <div style="font-size:0.875rem;color:rgba(49,51,63,0.6);">{rank}位：{num}番スキットル</div>
+                        <div style="font-size:2.25rem;font-weight:600;line-height:1.2;color:#31333F;">{prob*100:.1f}%</div>
+                        <div style="font-size:0.8rem;color:rgba(49,51,63,0.6);margin-top:2px;">的中率 {hit_rate*100:.1f}%　・　得点が入る確率 {score_rate*100:.1f}%</div>
+                    </div>
+                    ''',
+                    unsafe_allow_html=True
                 )
-                st.caption(f"的中率 {hit_rate*100:.1f}%　・　得点が入る確率 {score_rate*100:.1f}%")
 
 # ==========================================
 # 画面3：📋 評価実験
