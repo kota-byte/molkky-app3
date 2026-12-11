@@ -2,6 +2,8 @@ import math
 import multiprocessing as mp
 import os
 import random
+import sys
+from contextlib import contextmanager
 
 import pandas as pd
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -963,35 +965,73 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
 _MAX_WORKERS = min(os.cpu_count() or 1, 8)
 _executor = None
 _executor_broken = False
+# _executorが"spawn"コンテキストで作られている（＝_suppress_main_reexec()で
+# 保護しながらsubmitする必要がある）かどうか。forkのときはFalseのまま
+_executor_needs_main_guard = False
+
+
+@contextmanager
+def _suppress_main_reexec():
+    """"spawn"方式で子プロセスを作る・増やす（ProcessPoolExecutorはsubmit時に
+    遅延して子プロセスを起動する）間だけ、sys.modules["__main__"]の
+    __file__/__spec__を外す。
+    理由：Streamlitはユーザースクリプト(app.py)を実行する際、
+    sys.modules["__main__"]をapp.py自身を指す偽のモジュールに差し替える
+    （streamlit/runtime/scriptrunner/script_runner.pyで実装・コメントあり）。
+    "spawn"方式の子プロセスは起動時にこの__main__を再現しようとし、
+    __file__が付いているとapp.py全体を子プロセス側で丸ごと再実行してしまい、
+    st.set_page_config()やDB接続・gspread認証などの副作用が子プロセスの数だけ
+    重複して走る（実機のWindows環境で、ガード無しのテストスクリプトが子
+    プロセスの中で自分自身を再実行してしまう現象を確認済み）。
+    __file__/__spec__を外すと、multiprocessing.spawn側はpreparation_dataに
+    main_path/main_mod_nameを含めなくなり、子プロセスは最初からの再実行を
+    しない（ワーカー関数自体はこのsim_engine.py側の通常のモジュールとして
+    importされるので、それだけで動く）。処理が終わったら必ず元に戻す"""
+    main_mod = sys.modules.get("__main__")
+    if main_mod is None:
+        yield
+        return
+    had_file = hasattr(main_mod, "__file__")
+    saved_file = getattr(main_mod, "__file__", None)
+    saved_spec = getattr(main_mod, "__spec__", None)
+    try:
+        if had_file:
+            del main_mod.__file__
+        main_mod.__spec__ = None
+        yield
+    finally:
+        if had_file:
+            main_mod.__file__ = saved_file
+        main_mod.__spec__ = saved_spec
+
 
 def _get_executor():
-    global _executor, _executor_broken
+    global _executor, _executor_broken, _executor_needs_main_guard
     if _MAX_WORKERS <= 1 or _executor_broken:
         return None
     if _executor is None:
         try:
-            # 必ず"fork"コンテキストを使う（Streamlitのデフォルト起動設定に
-            # 依存しない）。理由：Streamlitはユーザースクリプト(app.py)を
-            # 実行する際、sys.modules["__main__"]をapp.py自身を指す偽の
-            # モジュールに差し替える（streamlit/runtime/scriptrunner/
-            # script_runner.pyで実装・コメントあり）。"spawn"方式（Windowsの
-            # デフォルト）で子プロセスを作ると、multiprocessing側はこの
-            # sys.modules["__main__"].__file__を見てapp.py全体を子プロセス
-            # 側で丸ごと再実行してしまい、st.set_page_config()やDB接続・
-            # gspread認証などの副作用が子プロセスの数だけ重複して走る
-            # （実際にローカルのWindows環境で、ガード無しのテストスクリプトが
-            # 子プロセスの中で自分自身を再実行してしまう現象を確認した）。
-            # "fork"方式はメモリをそのまま複製するだけでこの再実行が起きない
-            # ため、明示的にforkだけを使う。forkが使えない環境（Windows等）
-            # ではget_context自体が失敗するので、下のexceptで直列計算に
-            # フォールバックする（＝Windows上では常に直列、Linux/mac等の
-            # fork対応環境でのみ並列化が有効になる）
+            # "fork"方式はメモリをそのまま複製するだけで子プロセスがapp.pyを
+            # 再実行することはないので、使える環境（Linux/mac）ではこちらを
+            # 優先する。forkが使えない環境（Windows等）ではget_context自体が
+            # 失敗するので、下のexceptで"spawn"にフォールバックする
             ctx = mp.get_context("fork")
             _executor = ProcessPoolExecutor(max_workers=_MAX_WORKERS, mp_context=ctx)
+            _executor_needs_main_guard = False
+        except ValueError:
+            # forkが無い環境（Windows等）。_suppress_main_reexec()で保護
+            # しながら"spawn"を使えば並列化できる（検証済み）
+            try:
+                with _suppress_main_reexec():
+                    ctx = mp.get_context("spawn")
+                    _executor = ProcessPoolExecutor(max_workers=_MAX_WORKERS, mp_context=ctx)
+                _executor_needs_main_guard = True
+            except Exception:
+                _executor_broken = True
+                return None
         except Exception:
-            # プロセスプール自体を作れない実行環境（Windows、一部の
-            # サンドボックス/PaaS等）だと判断し、以降は毎回作り直しを
-            # 試さず直列にする
+            # プロセスプール自体を作れない実行環境（一部のサンドボックス/
+            # PaaS等）だと判断し、以降は毎回作り直しを試さず直列にする
             _executor_broken = True
             return None
     return _executor
@@ -1025,15 +1065,24 @@ def run_simulation(
     if executor is None:
         return _run_serial(candidates, my_score, my_miss, opponents, skittle_coords, df, n_sim)
 
-    # 候補ごとにn_simをワーカー数以下のチャンクに分割し、全チャンクをまとめて
-    # プロセスプールに投げる（的候補が少なくても1候補のn_sim自体を分割する
-    # ことで、コアを余らせないようにする）。各チャンクは完全に独立した
-    # モンテカルロ試行なので、結果を足し合わせるだけで良い（＝的ごとの
-    # win_countの合計は、同じ乱数列でなくても統計的に単一プロセスで
-    # n_sim回まとめて計算した場合と同じ分布になる）
+    # 候補ごとにn_simをチャンクに分割し、全チャンクをまとめてプロセスプールに
+    # 投げる（的候補が少なくても1候補のn_sim自体を分割することで、コアを
+    # 余らせないようにする）。各チャンクは完全に独立したモンテカルロ試行
+    # なので、結果を足し合わせるだけで良い（＝的ごとのwin_countの合計は、
+    # 同じ乱数列でなくても統計的に単一プロセスでn_sim回まとめて計算した
+    # 場合と同じ分布になる）。
+    # 1候補あたりのチャンク数は「ワーカー数 ÷ 候補数」を基準にする（候補数が
+    # ワーカー数より多い序盤は1候補1チャンクに留め、無駄なタスク数を増やさない）。
+    # "spawn"（Windows）ではタスクごとにdf等の引数をpickleし直すコストがあり、
+    # 候補数が多いとき（的候補ほぼ全部が安全になる序盤）旧来の「候補ごとに
+    # 必ずワーカー数ぶん分割」だと、候補数×ワーカー数個のタスクが発生して
+    # このpickleコストが計算そのものより重くなり、直列より遅くなっていた
+    # （実測で確認）。forkではこのコストはほぼ無い（メモリ共有）が、分割を
+    # 減らしても合計ワーカー稼働量は変わらないので損はない
+    chunks_per_candidate = max(1, min(_MAX_WORKERS, n_sim) // max(1, len(candidates)))
     tasks = []  # (target_num, chunk_size)
     for target_num in candidates:
-        num_chunks = min(_MAX_WORKERS, n_sim)
+        num_chunks = min(chunks_per_candidate, n_sim)
         if num_chunks <= 0:
             continue
         base, rem = divmod(n_sim, num_chunks)
@@ -1044,10 +1093,20 @@ def run_simulation(
 
     win_counts = {target_num: 0 for target_num in candidates}
     try:
-        futures = {
-            executor.submit(_simulate_candidate_chunk, target_num, my_score, my_miss, opponents, skittle_coords, df, chunk): target_num
-            for target_num, chunk in tasks
-        }
+        # "spawn"のプールは子プロセスをここ（submit）で遅延して起動するため、
+        # プール生成時だけでなくここでも_suppress_main_reexec()で保護する
+        # （ワーカーがクラッシュして後から補充されるときもここを通る）
+        if _executor_needs_main_guard:
+            with _suppress_main_reexec():
+                futures = {
+                    executor.submit(_simulate_candidate_chunk, target_num, my_score, my_miss, opponents, skittle_coords, df, chunk): target_num
+                    for target_num, chunk in tasks
+                }
+        else:
+            futures = {
+                executor.submit(_simulate_candidate_chunk, target_num, my_score, my_miss, opponents, skittle_coords, df, chunk): target_num
+                for target_num, chunk in tasks
+            }
         for future in as_completed(futures):
             target_num = futures[future]
             win_counts[target_num] += future.result()
