@@ -579,8 +579,15 @@ def push_layout_to_app(map_items, H):
     フィールド中央=0なので、field_map(0〜FIELD_WIDTH_M)から中央寄せして変換する。
     位置はfield_point()（真上マップと同じ、高さの予想を使った方法）で求める――この方法は
     奥行きのずれをすでに補正しているので、旧live版にあった _DEPTH_CORRECTION_M の
-    一律+0.1m補正はここでは行わない（実機で改めて検証が必要）"""
+    一律+0.1m補正はここでは行わない（実機で改めて検証が必要）。
+    番号が12本そろうまでは送信しない――数字の読み取りには数秒かかり（最初の
+    読み取りで約4秒、漏れた分の追加読み取りでさらに数秒）、その途中で投げられる・
+    スクリプトが終了するとアプリ側に未完成の盤面（一部のスキットルが「配置されて
+    いない」ことになった状態）がそのまま残ってしまうため"""
     if APP_DB_URL is None or H is None:
+        return
+    if len(map_items) < N_SKITTLES:
+        print(f"⏳ {now_str()} 番号が{len(map_items)}/{N_SKITTLES}本しかそろっていないため、アプリへの送信を見送りました")
         return
     coords_list = []
     for label, b in map_items:
