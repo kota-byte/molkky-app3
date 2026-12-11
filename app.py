@@ -47,6 +47,32 @@ _score_storage_component = components.declare_component("score_storage", path=_S
 _TARGET_SELECT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontend_components", "target_select")
 _target_select_component = components.declare_component("target_select", path=_TARGET_SELECT_DIR)
 
+def _scroll_to_top():
+    """画面の一番上までスクロールする。components.htmlは中身をiframeとして
+    描画するため、このiframe内でwindow.scrollTo()してもiframe自身しか
+    動かない。実際に表示されているStreamlitのページ（親ウィンドウ）を
+    動かすにはwindow.parentを使う必要がある"""
+    components.html(
+        """<script>
+        try { window.parent.scrollTo(0, 0); } catch (e) {}
+        try {
+            var doc = window.parent.document;
+            // 実際にスクロールする要素はStreamlitのバージョンによって変わるので、
+            // 候補を全部試す（実機確認では stMainBlockContainer だった）
+            var selectors = [
+                '[data-testid="stMainBlockContainer"]',
+                '.block-container',
+                'section.main',
+                '[data-testid="stAppViewContainer"]',
+            ];
+            selectors.forEach(function (sel) {
+                doc.querySelectorAll(sel).forEach(function (el) { el.scrollTop = 0; });
+            });
+        } catch (e) {}
+        </script>""",
+        height=0,
+    )
+
 _NAV_ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nav_icons")
 
 @st.cache_data
@@ -1410,6 +1436,12 @@ if st.session_state.fullscreen:
 elif page == "🎯 投擲データ記録":
     render_theme_css()
     render_page_header("🎯 投擲データ入力")
+    # 他の画面からこの画面に切り替わった直後、または「記録を保存する」で
+    # 次の投擲に移った直後は、画面の一番上（狙う番号の選択）から始められる
+    # ようスクロールし直す。それ以外の通常の操作（タップ等）での再実行では
+    # 動かさない
+    if _just_navigated or st.session_state.pop('_scroll_to_top_requested', False):
+        _scroll_to_top()
     st.markdown("""
         <style>
         {
@@ -1975,6 +2007,7 @@ elif page == "🎯 投擲データ記録":
                 # 自分が投げ終わったので、次は相手の番にする
                 _set_current_turn(_turn_identity(), _partner)
             st.toast("データを保存しました！", icon="✅")
+            st.session_state['_scroll_to_top_requested'] = True
             st.rerun()
 
     _render_fallen_grid_and_save()
