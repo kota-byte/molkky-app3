@@ -1605,21 +1605,20 @@ elif page == "🎯 投擲データ記録":
             else:
                 target_coord_missing = True
 
-        # 新しい投擲（狙う番号が変わった）ごとに「倒れたスキットル」の選択もリセットする。
         # カメラがこの投擲後の立て直し済み座標をすでに検知していれば
         # （pending_camera_coords。まだskittle_m_coordsには反映前）、実際に動いた
         # 番号そのものを初期選択に使う（これだけで狙った番号自体が動いていれば
         # 「成功」、他が混じっていれば「ガシャ」まで自動で言い当てられる）。
-        # カメラがまだ検知していない場合は、狙った的からの距離だけの推定
-        # （_collateral_candidates）は密集した盤面だと倒れていない番号まで
-        # 広く選んでしまい手直しが手間なので、何も選ばない状態から始める
+        # カメラがまだ検知していない場合は「倒れたスキットル」の選択はそのまま
+        # 残す。以前はここで毎回空に戻していたが、「倒れたスキットルをタップで
+        # 選んでから狙う番号を選び直す」という順番で使うと、その場で選んだ
+        # ものが消えてしまう不具合になっていたため。保存ボタンを押した時点で
+        # 改めて空に戻しているので、ここで強制的にリセットしなくても次の
+        # 投擲には影響しない
         _pending_coords = st.session_state.get('pending_camera_coords')
         if _pending_coords is not None:
             st.session_state.fallen_selection = _moved_candidates(st.session_state.skittle_m_coords, _pending_coords)
             st.session_state.fallen_selection_source = "camera" if st.session_state.fallen_selection else None
-        else:
-            st.session_state.fallen_selection = set()
-            st.session_state.fallen_selection_source = None
 
     if not is_opening_gasha:
         dist = st.slider("距離 (m)", 3.0, 10.0, 3.5, 0.5, key="dist_slider")
