@@ -44,7 +44,7 @@ import threading
 import time
 import traceback
 import urllib.request
-from collections import deque
+from collections import deque, Counter
 
 try:
     import winsound   # Windows専用。PCのスピーカーからも検知音を鳴らすため（他のOSでは鳴らさない）
@@ -1109,6 +1109,18 @@ def process(frame, frame_count=0):
                         ref_arr = np.array([b for _, b in ref_boxes])
                         for i, j in match_boxes(digit_slots, ref_arr):
                             carried_numbers[i] = ref_boxes[j][0]
+                    # 引き継ぎ元（アプリのDBの記録や前回の番号）自体が壊れていて、同じ番号が
+                    # 2本に対応してしまっていることがある（アプリ側の手動編集ミスや、過去の
+                    # 不具合で書き込まれた盤面など）。そのまま引き継ぐと「12番が2本」のように
+                    # 重複したまま固定されてしまうため、重複した番号は引き継ぎを取り消し、
+                    # 通常の数字認識で決め直す
+                    counts = Counter(carried_numbers.values())
+                    dup_nums = {n for n, c in counts.items() if c > 1}
+                    if dup_nums:
+                        for i in [i for i, n in carried_numbers.items() if n in dup_nums]:
+                            del carried_numbers[i]
+                        print(f"⚠️ {now_str()} 引き継ぎ元の番号が重複していたため取り消しました: "
+                              + ", ".join(f"{n}番" for n in sorted(dup_nums)))
                 slot_pairs = match_boxes(boxes, digit_slots)
                 to_read = []   # この処理で読む [(枠, スロットの添字), ...]（あとでまとめて1回で読む）
                 for i, j in slot_pairs:
