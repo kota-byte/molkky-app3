@@ -471,18 +471,29 @@ def get_success_rate(dist, obstacle_flags, df, close_count=0, near_count=0, pers
 
     return base
 
+_SCORE_RATE_CAP = 0.9
+
 def get_candidate_rates(target_num, coords_dict, df):
     """画面2のTOP3表示用に、target_numを狙った場合の的中率（ちょうど
     その的だけ倒れる確率）と、得点が入る確率（的中に加えて得点あり失敗・
     ガシャも含む、完全ミスにならない確率）を、シミュレーションを回さず
     現在の盤面1回分の幾何情報だけから計算する。勝利確率（run_simulationの
-    試合全体の推定）とは別の軽量な補助値"""
+    試合全体の推定）とは別の軽量な補助値。
+    rateとother_rateはそれぞれ別の過去データ条件（距離+障害物パターン／
+    密着方位数）から独立に推定しているため、単純に足すと1.0を超える
+    ことがある。本来どんな状況でも完全ミスの余地はゼロではないので、
+    1.0まで丸めて「絶対」と言い切ってしまわないよう、_SCORE_RATE_CAPで
+    頭打ちにする"""
     obs, close_count, near_count = get_obstacle_info(target_num, coords_dict)
     d = round(coords_dict[target_num][1] / 0.5) * 0.5
     d = max(3.0, min(10.0, d))
     rate = get_success_rate(d, obs, df, close_count, near_count)
     other_rate = _other_rate_for(sum(obs.values()))
-    return rate, min(1.0, rate + other_rate)
+    # 的中率（rate）自体が_SCORE_RATE_CAPを超えている場合にまでそこへ丸めて
+    # しまうと、得点が入る確率が的中率を下回るという逆転が起きてしまう
+    # （得点が入る確率は的中率を含むので、必ずrate以上になるべき）ため、
+    # その場合は上限をrate自身まで引き上げる
+    return rate, min(rate + other_rate, max(rate, _SCORE_RATE_CAP))
 
 def _non_bust_candidates(score, candidates):
     """実際の試合では、安全な（当てても50点を超えない）的がある限り、わざわざ
