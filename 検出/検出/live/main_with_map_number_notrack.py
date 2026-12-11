@@ -1177,7 +1177,13 @@ def process(frame, frame_count=0):
                     if checks_since_decided % REREAD_CHECKS == 0:
                         read_into_windows(frame, [(boxes[i], j) for i, j in pairs
                                                    if j not in hidden_refs and j not in carried_refs])
-                        decided = decide_from_windows()
+                        # 引き継ぎ済みの枠（carried_refs）・隠れていて消去法で付けた枠
+                        # （hidden_refs）はどちらもdigit_windowsに入っておらずこの読み
+                        # 直しのハンガリアン法に参加しないため、exclude_numbersで除外
+                        # しないと、読み直し中の枠がそれらの番号を奪って重複してしまう
+                        # （これが「番号の重複」バグの別経路だった）
+                        decided = decide_from_windows(
+                            exclude_numbers={ref_boxes[j][0] for j in carried_refs | hidden_refs})
                         changed = [(j, ref_boxes[j][0], num) for j, (num, _) in decided.items()
                                    if num != ref_boxes[j][0]]
                         if changed:
