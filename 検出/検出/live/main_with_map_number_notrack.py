@@ -103,7 +103,9 @@ SAVE_VIDEO = True
 #   "inset"    : 枠と番号を描いた映像の左側（検出をしない範囲）に真上マップを重ねる。ウィンドウは1つ
 #   "separate" : 重ねない。マップだけのウィンドウを別に出す
 VIDEO_LAYOUT = "inset"
-OUTPUT_DIR = os.path.join(LIVE_DIR, "output")   # 動画の保存先（プログラムと混ざらないよう、live の中の別フォルダ。無ければ作る）
+OUTPUT_DIR = r"C:\MolkkyCameraOutput"   # 動画の保存先。生動画が数GB〜数十GB溜まるため、OneDriveで
+                                         # 同期されるプロジェクト内（live の中）には置かない。
+                                         # テザリング時にアップロード分がモバイルデータを圧迫するのを防ぐ
 VIDEO_CRF = 18              # 保存する動画の画質（小さいほどきれい・大きいファイル）。処理し直しに使うので、少しきれいめにしている
 
 # 評価実験用の記録。True にすると OUTPUT_DIR/eval_<日時>/ に次のものを保存する（evaluate_snapshots.py で採点する）
