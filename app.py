@@ -1144,6 +1144,27 @@ def _apply_pending_camera_coords():
     st.session_state.last_target_no_for_autofill = None
     return True
 
+def _refresh_pending_camera_coords_from_db():
+    """DBを直接問い合わせてpending_camera_coordsを更新する。_poll_skittle_layout_from_camera
+    （5秒おきの定期ポーリング）から呼ばれるほか、「記録を保存する」ボタンでも押した
+    瞬間に直接呼ぶ。カメラの検知音が鳴った直後は、DBへの書き込みはもう終わっている
+    のに次のポーリングまで最大5秒のズレが残るため、ボタン側でも直接このタイミングで
+    問い合わせて、音が鳴った後ならいつ押しても確実に最新の配置を拾えるようにする。
+    新しい配置を取り込んだときはその配置の辞書を、更新が無ければNoneを返す"""
+    _coords, _updated_at = _load_skittle_layout_from_db(_skittle_identity())
+    if _updated_at is None or _updated_at == st.session_state.get('skittle_layout_last_seen'):
+        return None
+    st.session_state.skittle_layout_last_seen = _updated_at
+    _new_coords = {num: None for num in range(1, 13)}
+    for item in (_coords or []):
+        _n = item.get("n")
+        if _n and 1 <= _n <= 12:
+            _new_coords[_n] = (item["x"], item["y"])
+    st.session_state.pending_camera_coords = _new_coords
+    if not any(st.session_state.skittle_m_coords.values()):
+        _apply_pending_camera_coords()
+    return _new_coords
+
 @st.fragment(run_every=5)
 def _poll_skittle_layout_from_camera():
     """カメラ側（live計測システム）が盤面を更新していないか5秒おきに確認する。
@@ -1192,24 +1213,14 @@ def _poll_skittle_layout_from_camera():
             # 遅れるだけで実害はない
             st.rerun()
 
-    _coords, _updated_at = _load_skittle_layout_from_db(_skittle_identity())
-    if _updated_at is not None and _updated_at != st.session_state.get('skittle_layout_last_seen'):
-        st.session_state.skittle_layout_last_seen = _updated_at
-        _new_coords = {num: None for num in range(1, 13)}
-        for item in (_coords or []):
-            _n = item.get("n")
-            if _n and 1 <= _n <= 12:
-                _new_coords[_n] = (item["x"], item["y"])
-        st.session_state.pending_camera_coords = _new_coords
-        if not any(st.session_state.skittle_m_coords.values()):
-            _apply_pending_camera_coords()
-
+    _new_coords = _refresh_pending_camera_coords_from_db()
+    if _new_coords is not None:
         # 記録中（評価実験で試合をスタートしている間）だけ、カメラが送ってきた
         # この配置をスプレッドシートにも自動で残す（「📍 配置を記録する」ボタンを
-        # 手動で押す代わり）。この関数は冒頭のupdated_atチェックで同じ更新を
-        # 2回処理しないようになっているので、ここでの二重記録は起きない。
-        # これはアプリの表示状態（skittle_m_coords）とは別枠の記録なので、
-        # pending化の影響は受けず今まで通り検知のたびに記録する
+        # 手動で押す代わり）。_refresh_pending_camera_coords_from_dbは冒頭の
+        # updated_atチェックで同じ更新を2回処理しないようになっているので、
+        # ここでの二重記録は起きない。これはアプリの表示状態（skittle_m_coords）
+        # とは別枠の記録なので、pending化の影響は受けず今まで通り検知のたびに記録する
         _exp = st.session_state.get('experiment')
         if _exp and _exp.get('recording'):
             append_skittle_snapshot({
@@ -1768,6 +1779,10 @@ elif page == "🎯 投擲データ記録":
         st.caption(f"記録する結果: {_status_text}")
 
         if st.button("記録を保存する", type="primary", use_container_width=True):
+            # 5秒おきの定期ポーリングを待たず、押した瞬間にDBを直接確認する。これにより、
+            # カメラの検知音（DBへの書き込み完了の合図）が鳴った後ならいつ押しても、
+            # ポーリングの遅れでフォールバック（位置不明扱い）になることがなくなる
+            _refresh_pending_camera_coords_from_db()
             is_success_val = {
                 "成功": 1, "得点あり失敗": 2, "ガシャ（複数本倒れた）": 3, "完全ミス": 0
             }[success_val]
@@ -1842,17 +1857,10 @@ elif page == "🎯 投擲データ記録":
             # 状態に進み、以降の画面（AI戦術提示シミュレーター含む）はこの新しい
             # 配置を見ることになる
             if st.session_state.get('pending_camera_coords') is not None:
-                # カメラの検知結果は「倒れた（＝チェックを入れた）番号」だけ反映する。
-                # 倒れていない番号までカメラの言う位置で丸ごと上書きすると、誤検知
-                # （番号の見間違い等）で全画面表示から手動で直した配置が、次にカメラが
-                # 検知するたびに元の誤った状態へ戻ってしまう。倒れていない番号は
-                # 動いていないはずなので、アプリが今持っている値（手動修正済みかも
-                # しれない）を優先してそのまま残す
-                _pending = st.session_state.pending_camera_coords
-                _new_coords = dict(st.session_state.skittle_m_coords)
-                for _n in fallen_numbers:
-                    _new_coords[_n] = _pending.get(_n)
-                st.session_state.skittle_m_coords = _new_coords
+                # 一旦カメラの検知結果を盤面全体に丸ごと適用する（倒れていない番号も
+                # 含めて上書き）。本来は「倒れた番号だけ反映」で手動修正を守っていたが、
+                # カメラの検知状況を直接確認したいので優先度を切り替えている
+                st.session_state.skittle_m_coords = dict(st.session_state.pending_camera_coords)
                 st.session_state.pending_camera_coords = None
                 st.session_state.last_target_no_for_autofill = None
                 st.session_state['canvas_version'] = st.session_state.get('canvas_version', 0) + 1
