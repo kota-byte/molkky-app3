@@ -899,14 +899,6 @@ def _match_end_dialog():
         st.toast("試合結果を記録しました！", icon="✅")
         st.rerun()
 
-@st.dialog("得点をリセット")
-def _reset_score_confirm_dialog():
-    st.warning("現在の得点・連続ミス数と、スキットル配置（マップ）が公式の初期配置に戻ります。この操作は元に戻せません。")
-    if st.button("リセットする", type="primary", use_container_width=True):
-        _reset_current_game()
-        st.rerun()
-    if st.button("キャンセル", use_container_width=True):
-        st.rerun()
 
 # スマホでの横スクロールを防ぐ（両画面共通）
 st.markdown("""
@@ -1599,7 +1591,20 @@ elif page == "🎯 投擲データ記録":
         col_reset, col_undo = st.columns(2)
         with col_reset:
             if st.button("🔄 得点をリセット"):
-                _reset_score_confirm_dialog()
+                # 「ひとつ戻る」で元に戻せるよう、リセット前の状態を控えておく
+                # （投擲の「ひとつ戻る」と同じ枠を使い回す。kindで種類を区別する）
+                st.session_state['last_throw_undo'] = {
+                    'kind': 'reset',
+                    'player': st.session_state.current_player,
+                    'my_score_game': ps['my_score_game'],
+                    'my_miss_game': ps['my_miss_game'],
+                    'my_total_score': ps['my_total_score'],
+                    'game_message': ps['game_message'],
+                    'skittle_m_coords': dict(st.session_state.skittle_m_coords),
+                    'obstacles': dict(st.session_state.obstacles),
+                }
+                _reset_current_game()
+                st.rerun()
         with col_undo:
             _undo = st.session_state.get('last_throw_undo')
             _undo_disabled = _undo is None or _undo.get('player') != st.session_state.current_player
@@ -1608,17 +1613,25 @@ elif page == "🎯 投擲データ記録":
                 ps['my_miss_game'] = _undo['my_miss_game']
                 ps['my_total_score'] = _undo['my_total_score']
                 ps['game_message'] = _undo['game_message']
-                st.session_state.obstacles = _undo['obstacles']
-                _exp = st.session_state.experiment
-                _exp['throw_count'] = _undo['exp_throw_count']
-                _exp['my_bounce_count'] = _undo['exp_my_bounce_count']
-                _exp['miss_loss'] = _undo['exp_miss_loss']
-                if _undo['throw_log_id'] is not None:
-                    with db_conn.session as s:
-                        s.execute(text("DELETE FROM throw_logs WHERE id = :id"), {"id": _undo['throw_log_id']})
-                        s.commit()
-                if _undo.get('prev_turn') is not None:
-                    _set_current_turn(_turn_identity(), _undo['prev_turn'])
+                if _undo.get('kind') == 'reset':
+                    # 「🔄 得点をリセット」の取り消し：マップ・障害物フラグもリセット前の状態に戻す
+                    st.session_state.skittle_m_coords = _undo['skittle_m_coords']
+                    st.session_state.obstacles = _undo['obstacles']
+                    st.session_state.last_target_no_for_autofill = None
+                    st.session_state['canvas_version'] = st.session_state.get('canvas_version', 0) + 1
+                    _mark_skittle_layout_dirty()
+                else:
+                    st.session_state.obstacles = _undo['obstacles']
+                    _exp = st.session_state.experiment
+                    _exp['throw_count'] = _undo['exp_throw_count']
+                    _exp['my_bounce_count'] = _undo['exp_my_bounce_count']
+                    _exp['miss_loss'] = _undo['exp_miss_loss']
+                    if _undo['throw_log_id'] is not None:
+                        with db_conn.session as s:
+                            s.execute(text("DELETE FROM throw_logs WHERE id = :id"), {"id": _undo['throw_log_id']})
+                            s.commit()
+                    if _undo.get('prev_turn') is not None:
+                        _set_current_turn(_turn_identity(), _undo['prev_turn'])
                 st.session_state['last_throw_undo'] = None
                 st.cache_data.clear()
                 _mark_score_dirty()
@@ -1835,6 +1848,7 @@ elif page == "🎯 投擲データ記録":
             _exp = st.session_state.experiment
             _partner = st.session_state.get('board_share_partner')
             st.session_state['last_throw_undo'] = {
+                'kind': 'throw',
                 'player': st.session_state.current_player,
                 'my_score_game': ps['my_score_game'],
                 'my_miss_game': ps['my_miss_game'],
