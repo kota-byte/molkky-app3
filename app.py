@@ -160,6 +160,17 @@ SKITTLE_SNAPSHOT_COLUMNS = ["ユーザーID", "タイムスタンプ", "試合�
 SKITTLE_SAVE_SNAPSHOT_COLUMNS = ["ユーザーID", "タイムスタンプ", "試合番号", "条件", "スキットル配置",
                                   "カメラ投擲後配置", "選択元"]
 
+# 公式の初期配置（検出側のfield_map.pyのformation_positions()と同じ幾何：手前から
+# 1・2 / 3・10・4 / 5・11・12・6 / 7・9・8 の4列、隣どうしがくっついた並び）。
+# こちらのx座標はフィールド中央=0の基準（検出側は0〜FIELD_WIDTH_Mの絶対座標で、
+# カメラ側のpush_layout_to_appが送信時にx - FIELD_WIDTH_M/2で変換している）
+INITIAL_SKITTLE_FORMATION = {
+    1: (-0.0275, 3.5), 2: (0.0275, 3.5),
+    3: (-0.055, 3.5476), 10: (0.0, 3.5476), 4: (0.055, 3.5476),
+    5: (-0.0825, 3.5953), 11: (-0.0275, 3.5953), 12: (0.0275, 3.5953), 6: (0.0825, 3.5953),
+    7: (-0.055, 3.6429), 9: (0.0, 3.6429), 8: (0.055, 3.6429),
+}
+
 def _gsheets_log_error(context, e):
     import traceback
     print(f"[gsheets] {context} failed: {e}", file=sys.stderr)
@@ -462,6 +473,12 @@ def _reset_current_game():
     # 前の試合のシミュレーション結果が新しい試合に紛れ込んで見えてしまう
     # ことがないよう、試合の区切り（開始・終了）でクリアする
     st.session_state.pop('sim_top3_result', None)
+    # スキットル配置も次の試合の公式の初期配置に戻す。カメラ運用中でも、次に
+    # カメラが新しい配置を検知するまでの間は仮の表示として初期配置を見せておく
+    st.session_state.skittle_m_coords = dict(INITIAL_SKITTLE_FORMATION)
+    st.session_state.last_target_no_for_autofill = None
+    st.session_state['canvas_version'] = st.session_state.get('canvas_version', 0) + 1
+    _mark_skittle_layout_dirty()
 
 def _save_own_score_to_db(score, miss):
     """自分の得点・連続ミスをDBに保存する。board_share_partnerで組んだ相手が
@@ -1573,9 +1590,7 @@ elif page == "🎯 投擲データ記録":
         col_reset, col_undo = st.columns(2)
         with col_reset:
             if st.button("🔄 得点をリセット"):
-                ps['my_score_game'] = 0
-                ps['my_miss_game'] = 0
-                _mark_score_dirty()
+                _reset_current_game()
                 st.rerun()
         with col_undo:
             _undo = st.session_state.get('last_throw_undo')
@@ -1952,8 +1967,7 @@ elif page == "🎯 投擲データ記録":
                         # match_logsの「自分の最終得点」が0になってしまう
                         _log_match_end("勝ち", notify_partner=True)
                     ps['my_total_score'] += 50
-                    ps['my_score_game'] = 0
-                    ps['my_miss_game'] = 0
+                    _reset_current_game()
                     ps['game_message'] = "🎉 50点ちょうど！このゲームクリア！次のゲームへ"
                 elif ps['my_score_game'] > 50:
                     ps['my_score_game'] = 25
@@ -1967,8 +1981,7 @@ elif page == "🎯 投擲データ記録":
                         if exp['recording']:
                             _log_match_end("勝ち", notify_partner=True)
                         ps['my_total_score'] += 50
-                        ps['my_score_game'] = 0
-                        ps['my_miss_game'] = 0
+                        _reset_current_game()
                         ps['game_message'] = "🎉 50点ちょうど！このゲームクリア！次のゲームへ"
                     elif ps['my_score_game'] > 50:
                         ps['my_score_game'] = 25
@@ -1982,8 +1995,7 @@ elif page == "🎯 投擲データ記録":
                         if exp['recording']:
                             _log_match_end("勝ち", notify_partner=True)
                         ps['my_total_score'] += 50
-                        ps['my_score_game'] = 0
-                        ps['my_miss_game'] = 0
+                        _reset_current_game()
                         ps['game_message'] = "🎉 50点ちょうど！このゲームクリア！次のゲームへ"
                     elif ps['my_score_game'] > 50:
                         ps['my_score_game'] = 25
@@ -2001,8 +2013,7 @@ elif page == "🎯 投擲データ記録":
                         # 記録されるようにする（自分が3連続ミスで負けた＝相手の勝ち）
                         _log_match_end("負け", notify_partner=True, result_for_target="勝ち")
                     ps['my_total_score'] += _final_score_before_loss
-                    ps['my_score_game'] = 0
-                    ps['my_miss_game'] = 0
+                    _reset_current_game()
                     ps['game_message'] = "😢 3回連続ミス！このゲーム終了...次のゲームへ"
 
             for k in st.session_state.obstacles:
