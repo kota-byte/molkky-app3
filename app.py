@@ -437,49 +437,52 @@ def _mark_score_dirty():
     st.session_state.score_dirty = True
 
 def _load_own_score_from_db(player_name):
-    """自分の得点・連続ミス・累計得点をDBから読む（別ブラウザ・別端末でログイン
-    した時に前回の続きから表示するため）。記録がまだ無ければNone"""
+    """自分の得点・連続ミスをDBから読む（別ブラウザ・別端末でログインした時に
+    前回の続きから表示するため）。記録がまだ無ければNone。
+    累計得点(total_score)はここでは信用しない：後から追加した列なので、
+    追加前から記録のあったプレイヤーの行は列追加時点でDB側が一律0扱いになって
+    しまっており、それをそのまま復元に使うとlocalStorageにある本当の累計が
+    上書きで消えてしまう。累計は従来通りlocalStorage側を正とする"""
     result = db_conn.query(
-        "SELECT score, miss, total_score FROM player_scores WHERE player_name = :name",
+        "SELECT score, miss FROM player_scores WHERE player_name = :name",
         params={"name": player_name}, ttl=0
     )
     if result.empty:
         return None
     row = result.iloc[0]
-    return int(row["score"]), int(row["miss"]), int(row["total_score"] or 0)
+    return int(row["score"]), int(row["miss"])
 
 # アプリ切り替え等でセッションが切れた場合、得点はセッション内にしか
-# 保持していないため0に戻ってしまう。まずDB（player_scores）を見に行き、
-# 保存済みならそれを使う（別ブラウザ・別端末でログインしても続きから
-# 見られるようにするため）。DBにまだ記録が無い（このプレイヤーで一度も
-# 得点を保存したことが無い）場合だけ、従来通りプレイヤー名の自動復元と
-# 同様にブラウザのlocalStorageから前回の得点状態を読み戻す
+# 保持していないため0に戻ってしまう。得点・連続ミスはDB（player_scores）に
+# 保存済みならそれを使う（別ブラウザ・別端末でログインしても続きから見られる
+# ようにするため）。累計得点は_load_own_score_from_dbのコメントの通りDB側を
+# 信用せず、従来通りブラウザのlocalStorageから読み戻す。コンポーネントは
+# 初回呼び出し時はNoneを返す（フロントエンドとの往復がまだ終わっていない）
+# ため、その結果が届くまでは確定させない
 if not st.session_state.score_restore_checked:
     _db_score = _load_own_score_from_db(st.session_state.current_player)
-    if _db_score is not None:
+    _restored_score = _score_storage_component(
+        action="load", storageKey=_score_storage_key(), key="score_restore",
+    )
+    if _restored_score is not None:
         st.session_state.score_restore_checked = True
-        _db_my_score, _db_my_miss, _db_my_total = _db_score
-        st.session_state.player_game_state[st.session_state.current_player] = {
-            'my_score_game': _db_my_score,
-            'my_miss_game': _db_my_miss,
-            'my_total_score': _db_my_total,
-            'game_message': None,
-        }
+        _local = _restored_score if isinstance(_restored_score, dict) else {}
+        if _db_score is not None:
+            _db_my_score, _db_my_miss = _db_score
+            st.session_state.player_game_state[st.session_state.current_player] = {
+                'my_score_game': _db_my_score,
+                'my_miss_game': _db_my_miss,
+                'my_total_score': _local.get('my_total_score', 0),
+                'game_message': None,
+            }
+        elif _local:
+            st.session_state.player_game_state[st.session_state.current_player] = {
+                'my_score_game': _local.get('my_score_game', 0),
+                'my_miss_game': _local.get('my_miss_game', 0),
+                'my_total_score': _local.get('my_total_score', 0),
+                'game_message': None,
+            }
         st.rerun()
-    else:
-        _restored_score = _score_storage_component(
-            action="load", storageKey=_score_storage_key(), key="score_restore",
-        )
-        if _restored_score is not None:
-            st.session_state.score_restore_checked = True
-            if isinstance(_restored_score, dict) and _restored_score:
-                st.session_state.player_game_state[st.session_state.current_player] = {
-                    'my_score_game': _restored_score.get('my_score_game', 0),
-                    'my_miss_game': _restored_score.get('my_miss_game', 0),
-                    'my_total_score': _restored_score.get('my_total_score', 0),
-                    'game_message': None,
-                }
-            st.rerun()
 
 def get_player_state():
     """ログイン中のプレイヤーごとに得点状態を分けて保持する"""
