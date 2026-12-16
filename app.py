@@ -1618,111 +1618,113 @@ elif page == "🎯 投擲データ記録":
 
     st.divider()
 
-    # 文字入力のできないプルダウンで番号を選ぶ（ネイティブ<select>/<input>は
-    # 使わない。iOS SafariでWebViewのネイティブフォーム部品がキーボード表示に
-    # なってしまう既知の不具合があるため、自前のタップ式リストで実装している）
-    if "target_no_value" not in st.session_state:
-        st.session_state.target_no_value = 12
-    st.caption("狙う番号")
-    _target_options = [str(n) for n in range(1, 13)] + ["ガシャ"]
-    _target_selected_str = _target_select_component(
-        options=_target_options,
-        value=str(st.session_state.target_no_value),
-        key="target_select_component",
-        default=str(st.session_state.target_no_value),
-    )
-    # コンポーネントに渡すvalueは今回のスクリプト実行開始時点のsession_stateなので、
-    # 選択直後の1回だけ戻り値と食い違う。食い違っていたらここでsession_stateを
-    # 更新してrerunし、次の描画でコンポーネント側の表示ラベルも最新値に揃える
-    if _target_selected_str is not None and _target_selected_str != str(st.session_state.target_no_value):
-        st.session_state.target_no_value = (
-            "ガシャ" if _target_selected_str == "ガシャ" else int(_target_selected_str)
+    @st.fragment
+    def _render_target_and_obstacle_section():
+        """「狙う番号」の切替（番号⇔ガシャ）は、カスタムコンポーネントの値変化で
+        自動的に1回、さらに表示ラベルをsession_stateに揃えるための明示的な
+        st.rerun()でもう1回、計2回スクリプトが走る。ここを@st.fragmentにして
+        おくことで、この2回の再実行がこのフラグメントの範囲だけに収まり、
+        カメラ配置ポーリングや得点カード・対戦相手入力など画面全体のフル再実行
+        （その都度のDB問い合わせを含む）を毎回巻き込まずに済む。狙った番号・
+        距離・障害物フラグはsession_state経由で_render_fallen_grid_and_save側
+        （そちらは別フラグメントなので、使う直前にsession_stateから読み直している）
+        に渡る"""
+        # 文字入力のできないプルダウンで番号を選ぶ（ネイティブ<select>/<input>は
+        # 使わない。iOS SafariでWebViewのネイティブフォーム部品がキーボード表示に
+        # なってしまう既知の不具合があるため、自前のタップ式リストで実装している）
+        if "target_no_value" not in st.session_state:
+            st.session_state.target_no_value = 12
+        st.caption("狙う番号")
+        _target_options = [str(n) for n in range(1, 13)] + ["ガシャ"]
+        _target_selected_str = _target_select_component(
+            options=_target_options,
+            value=str(st.session_state.target_no_value),
+            key="target_select_component",
+            default=str(st.session_state.target_no_value),
         )
-        st.rerun()
-    target_no = st.session_state.target_no_value
-    is_opening_gasha = (target_no == "ガシャ")
+        # コンポーネントに渡すvalueは今回のスクリプト実行開始時点のsession_stateなので、
+        # 選択直後の1回だけ戻り値と食い違う。食い違っていたらここでsession_stateを
+        # 更新してrerunし、次の描画でコンポーネント側の表示ラベルも最新値に揃える
+        # （@st.fragmentの中なので、このrerunはこのフラグメントの再実行だけで済む）
+        if _target_selected_str is not None and _target_selected_str != str(st.session_state.target_no_value):
+            st.session_state.target_no_value = (
+                "ガシャ" if _target_selected_str == "ガシャ" else int(_target_selected_str)
+            )
+            st.rerun()
+        target_no = st.session_state.target_no_value
+        is_opening_gasha = (target_no == "ガシャ")
 
-    # 狙う番号を変更したら、マップ上の配置から距離・障害物配置を自動入力する
-    # （「ガシャ」＝特定の1本を狙わない投擲のため、マップから自動入力はしない）。
-    # 番号だけでなく、その番号の現在の座標も合わせて比較する。番号が前回と
-    # 同じでも（2投連続で同じスキットルを狙う等）、間にマップが更新されて
-    # 座標が変わっていれば改めて自動入力し直す必要があるため
-    if "last_target_no_for_autofill" not in st.session_state:
-        st.session_state.last_target_no_for_autofill = None
-    target_coord_missing = False
-    _current_coord = None if is_opening_gasha else st.session_state.skittle_m_coords.get(target_no)
-    _autofill_key = (target_no, _current_coord)
-    if _autofill_key != st.session_state.last_target_no_for_autofill:
-        st.session_state.last_target_no_for_autofill = _autofill_key
+        # 狙う番号を変更したら、マップ上の配置から距離・障害物配置を自動入力する
+        # （「ガシャ」＝特定の1本を狙わない投擲のため、マップから自動入力はしない）。
+        # 番号だけでなく、その番号の現在の座標も合わせて比較する。番号が前回と
+        # 同じでも（2投連続で同じスキットルを狙う等）、間にマップが更新されて
+        # 座標が変わっていれば改めて自動入力し直す必要があるため
+        if "last_target_no_for_autofill" not in st.session_state:
+            st.session_state.last_target_no_for_autofill = None
+        target_coord_missing = False
+        _current_coord = None if is_opening_gasha else st.session_state.skittle_m_coords.get(target_no)
+        _autofill_key = (target_no, _current_coord)
+        if _autofill_key != st.session_state.last_target_no_for_autofill:
+            st.session_state.last_target_no_for_autofill = _autofill_key
+            if not is_opening_gasha:
+                if _current_coord is not None:
+                    st.session_state["dist_slider"] = min(10.0, max(3.0, round(_current_coord[1] / 0.5) * 0.5))
+                    flags = get_obstacle_flags(target_no, st.session_state.skittle_m_coords)
+                    for k in st.session_state.obstacles:
+                        st.session_state.obstacles[k] = bool(flags.get(k, 0))
+                else:
+                    target_coord_missing = True
+
+            # カメラがこの投擲後の立て直し済み座標をすでに検知していれば
+            # （pending_camera_coords。まだskittle_m_coordsには反映前）、実際に動いた
+            # 番号そのものを初期選択に使う（これだけで狙った番号自体が動いていれば
+            # 「成功」、他が混じっていれば「ガシャ」まで自動で言い当てられる）。
+            # カメラがまだ検知していない場合は「倒れたスキットル」の選択はそのまま
+            # 残す。以前はここで毎回空に戻していたが、「倒れたスキットルをタップで
+            # 選んでから狙う番号を選び直す」という順番で使うと、その場で選んだ
+            # ものが消えてしまう不具合になっていたため。保存ボタンを押した時点で
+            # 改めて空に戻しているので、ここで強制的にリセットしなくても次の
+            # 投擲には影響しない
+            _pending_coords = st.session_state.get('pending_camera_coords')
+            if _pending_coords is not None:
+                st.session_state.fallen_selection = _moved_candidates(st.session_state.skittle_m_coords, _pending_coords)
+                st.session_state.fallen_selection_source = "camera" if st.session_state.fallen_selection else None
+
         if not is_opening_gasha:
-            if _current_coord is not None:
-                st.session_state["dist_slider"] = min(10.0, max(3.0, round(_current_coord[1] / 0.5) * 0.5))
-                flags = get_obstacle_flags(target_no, st.session_state.skittle_m_coords)
-                for k in st.session_state.obstacles:
-                    st.session_state.obstacles[k] = bool(flags.get(k, 0))
-            else:
-                target_coord_missing = True
+            st.slider("距離 (m)", 3.0, 10.0, 3.5, 0.5, key="dist_slider")
+            if target_coord_missing:
+                st.caption("⚠️ このスキットルはマップに配置されていません。距離・障害物配置は手動で入力してください。")
 
-        # カメラがこの投擲後の立て直し済み座標をすでに検知していれば
-        # （pending_camera_coords。まだskittle_m_coordsには反映前）、実際に動いた
-        # 番号そのものを初期選択に使う（これだけで狙った番号自体が動いていれば
-        # 「成功」、他が混じっていれば「ガシャ」まで自動で言い当てられる）。
-        # カメラがまだ検知していない場合は「倒れたスキットル」の選択はそのまま
-        # 残す。以前はここで毎回空に戻していたが、「倒れたスキットルをタップで
-        # 選んでから狙う番号を選び直す」という順番で使うと、その場で選んだ
-        # ものが消えてしまう不具合になっていたため。保存ボタンを押した時点で
-        # 改めて空に戻しているので、ここで強制的にリセットしなくても次の
-        # 投擲には影響しない
-        _pending_coords = st.session_state.get('pending_camera_coords')
-        if _pending_coords is not None:
-            st.session_state.fallen_selection = _moved_candidates(st.session_state.skittle_m_coords, _pending_coords)
-            st.session_state.fallen_selection_source = "camera" if st.session_state.fallen_selection else None
+        if not is_opening_gasha:
+            st.subheader("障害物配置")
+            st.caption("ターゲット周囲の状況をタップ（前＝自分に近い側）")
 
-    if not is_opening_gasha:
-        dist = st.slider("距離 (m)", 3.0, 10.0, 3.5, 0.5, key="dist_slider")
-        if target_coord_missing:
-            st.caption("⚠️ このスキットルはマップに配置されていません。距離・障害物配置は手動で入力してください。")
-    else:
-        # ガシャ狙いには距離の概念が無い。以下のフラグメント関数（引数として
-        # distを受け取る）の呼び出し時にNameErrorにならないよう明示的にNoneにする
-        dist = None
+            keys = [
+                ['nw', 'n', 'ne'],
+                ['w',  None, 'e'],
+                ['sw', 's', 'se']
+            ]
+            labels = {
+                'nw': '左奥', 'n': '奥', 'ne': '右奥',
+                'w': '左', 'e': '右',
+                'sw': '左前', 's': '手前', 'se': '右前'
+            }
 
-    st.divider()
+            def _toggle_obstacle(k):
+                st.session_state.obstacles[k] = not st.session_state.obstacles[k]
 
-    if not is_opening_gasha:
-        st.subheader("障害物配置")
-        st.caption("ターゲット周囲の状況をタップ（前＝自分に近い側）")
+            with st.container(key="obstacle_grid"):
+                for row in keys:
+                    cols = st.columns(3, gap="small")
+                    for i, key in enumerate(row):
+                        if key is None:
+                            cols[i].button("🎯", disabled=True, key="center_target")
+                        else:
+                            is_active = st.session_state.obstacles[key]
+                            label = f"🚩 {labels[key]}" if is_active else labels[key]
+                            cols[i].button(label, key=f"btn_{key}", on_click=_toggle_obstacle, args=(key,))
 
-        keys = [
-            ['nw', 'n', 'ne'],
-            ['w',  None, 'e'],
-            ['sw', 's', 'se']
-        ]
-        labels = {
-            'nw': '左奥', 'n': '奥', 'ne': '右奥',
-            'w': '左', 'e': '右',
-            'sw': '左前', 's': '手前', 'se': '右前'
-        }
-
-        def _toggle_obstacle(k):
-            st.session_state.obstacles[k] = not st.session_state.obstacles[k]
-
-        with st.container(key="obstacle_grid"):
-            for row in keys:
-                cols = st.columns(3, gap="small")
-                for i, key in enumerate(row):
-                    if key is None:
-                        cols[i].button("🎯", disabled=True, key="center_target")
-                    else:
-                        is_active = st.session_state.obstacles[key]
-                        label = f"🚩 {labels[key]}" if is_active else labels[key]
-                        # on_clickはスクリプト本体が動き出す前（＝このlabel計算より前）
-                        # に処理されるので、明示的なst.rerun()を呼ばなくても
-                        # クリックした瞬間のこの1回の再実行だけでラベルが切り替わる。
-                        # st.rerun()を足すと、クリックで自然に起きる再実行に加えて
-                        # もう1回フルスクリプトが走ってしまい（ペア共有時は
-                        # DB問い合わせも倍になる）、反映が遅く感じる原因になっていた
-                        cols[i].button(label, key=f"btn_{key}", on_click=_toggle_obstacle, args=(key,))
+    _render_target_and_obstacle_section()
 
     st.divider()
 
@@ -1741,6 +1743,14 @@ elif page == "🎯 投擲データ記録":
         このブロックだけの再実行に限定する。保存ボタンを押した時だけ最後に
         明示的なst.rerun()（引数なし＝常にフルスクリプト再実行）が呼ばれ、
         得点カードや投擲履歴など画面全体を通常通り更新する"""
+        # 狙う番号・距離は別フラグメント（_render_target_and_obstacle_section）が
+        # 管理しているので、Pythonのクロージャ変数（このフラグメント単体が
+        # 再実行された前後で古いままになりうる）には頼らず、session_stateから
+        # 都度読み直す
+        target_no = st.session_state.target_no_value
+        is_opening_gasha = (target_no == "ガシャ")
+        dist = None if is_opening_gasha else st.session_state.get("dist_slider")
+
         if "fallen_selection" not in st.session_state:
             st.session_state.fallen_selection = set()
 
