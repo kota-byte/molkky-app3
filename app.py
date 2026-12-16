@@ -1761,7 +1761,7 @@ elif page == "🎯 投擲データ記録":
         elif _sel_source == "guess":
             st.caption("📍 カメラ未検知のため距離による推定を選択済み。必ず確認してください")
         # 全部倒れた（ガシャで12本すべてなど）時に1本ずつタップしなくて済むように
-        st.button("✅ 全部倒れた", key="fallen_select_all", on_click=_select_all_fallen,
+        st.button("✅ 全選択", key="fallen_select_all", on_click=_select_all_fallen,
                   use_container_width=True)
         with st.container(key="fallen_grid"):
             for row_start in (0, 6):
