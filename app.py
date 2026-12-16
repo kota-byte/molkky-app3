@@ -1751,12 +1751,18 @@ elif page == "🎯 投擲データ記録":
             else:
                 sel.add(n)
 
+        def _select_all_fallen():
+            st.session_state.fallen_selection = set(range(1, 13))
+
         st.caption("倒れたスキットル番号（倒れていなければ何も選ばない）")
         _sel_source = st.session_state.get("fallen_selection_source")
         if _sel_source == "camera":
             st.caption("📷 カメラの検知結果から自動選択済み。違っていればタップで直してください")
         elif _sel_source == "guess":
             st.caption("📍 カメラ未検知のため距離による推定を選択済み。必ず確認してください")
+        # 全部倒れた（ガシャで12本すべてなど）時に1本ずつタップしなくて済むように
+        st.button("✅ 全部倒れた", key="fallen_select_all", on_click=_select_all_fallen,
+                  use_container_width=True)
         with st.container(key="fallen_grid"):
             for row_start in (0, 6):
                 cols = st.columns(6, gap="small")
