@@ -1761,8 +1761,11 @@ elif page == "🎯 投擲データ記録":
             else:
                 sel.add(n)
 
-        def _select_all_fallen():
-            st.session_state.fallen_selection = set(range(1, 13))
+        def _toggle_select_all_fallen():
+            if len(st.session_state.fallen_selection) == 12:
+                st.session_state.fallen_selection = set()
+            else:
+                st.session_state.fallen_selection = set(range(1, 13))
 
         st.caption("倒れたスキットル番号（倒れていなければ何も選ばない）")
         _sel_source = st.session_state.get("fallen_selection_source")
@@ -1770,9 +1773,12 @@ elif page == "🎯 投擲データ記録":
             st.caption("📷 カメラの検知結果から自動選択済み。違っていればタップで直してください")
         elif _sel_source == "guess":
             st.caption("📍 カメラ未検知のため距離による推定を選択済み。必ず確認してください")
-        # 全部倒れた（ガシャで12本すべてなど）時に1本ずつタップしなくて済むように
-        st.button("✅ 全選択", key="fallen_select_all", on_click=_select_all_fallen,
-                  use_container_width=True)
+        # 全部倒れた（ガシャで12本すべてなど）時に1本ずつタップしなくて済むように。
+        # 全選択済みの時はボタン自体が「全解除」に切り替わり、もう一度押すと
+        # まとめて外せる
+        _all_selected = len(st.session_state.fallen_selection) == 12
+        st.button("🔲 全解除" if _all_selected else "✅ 全選択", key="fallen_select_all",
+                  on_click=_toggle_select_all_fallen, use_container_width=True)
         with st.container(key="fallen_grid"):
             for row_start in (0, 6):
                 cols = st.columns(6, gap="small")
