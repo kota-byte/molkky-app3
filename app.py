@@ -128,6 +128,7 @@ def init_db():
         s.execute(text("ALTER TABLE throw_logs ADD COLUMN IF NOT EXISTS gasha_count INTEGER"))
         s.execute(text("ALTER TABLE players ADD COLUMN IF NOT EXISTS share_partner TEXT"))
         s.execute(text("ALTER TABLE match_win_events ADD COLUMN IF NOT EXISTS result_for_target TEXT DEFAULT '負け'"))
+        s.execute(text("ALTER TABLE player_scores ADD COLUMN IF NOT EXISTS total_score INTEGER DEFAULT 0"))
 
         # 導入前の既存データ（プレイヤー未設定）は kota のデータとして移行
         s.execute(text("INSERT INTO players (name) VALUES ('kota') ON CONFLICT (name) DO NOTHING"))
@@ -435,23 +436,50 @@ def _score_storage_key():
 def _mark_score_dirty():
     st.session_state.score_dirty = True
 
-# アプリ切り替え等でセッションが切れた場合、得点はセッション内にしか
-# 保持していないため0に戻ってしまう。プレイヤー名の自動復元と同様に、
-# ブラウザのlocalStorageから前回の得点状態を一度だけ読み戻す
-if not st.session_state.score_restore_checked:
-    _restored_score = _score_storage_component(
-        action="load", storageKey=_score_storage_key(), key="score_restore",
+def _load_own_score_from_db(player_name):
+    """自分の得点・連続ミス・累計得点をDBから読む（別ブラウザ・別端末でログイン
+    した時に前回の続きから表示するため）。記録がまだ無ければNone"""
+    result = db_conn.query(
+        "SELECT score, miss, total_score FROM player_scores WHERE player_name = :name",
+        params={"name": player_name}, ttl=0
     )
-    if _restored_score is not None:
+    if result.empty:
+        return None
+    row = result.iloc[0]
+    return int(row["score"]), int(row["miss"]), int(row["total_score"] or 0)
+
+# アプリ切り替え等でセッションが切れた場合、得点はセッション内にしか
+# 保持していないため0に戻ってしまう。まずDB（player_scores）を見に行き、
+# 保存済みならそれを使う（別ブラウザ・別端末でログインしても続きから
+# 見られるようにするため）。DBにまだ記録が無い（このプレイヤーで一度も
+# 得点を保存したことが無い）場合だけ、従来通りプレイヤー名の自動復元と
+# 同様にブラウザのlocalStorageから前回の得点状態を読み戻す
+if not st.session_state.score_restore_checked:
+    _db_score = _load_own_score_from_db(st.session_state.current_player)
+    if _db_score is not None:
         st.session_state.score_restore_checked = True
-        if isinstance(_restored_score, dict) and _restored_score:
-            st.session_state.player_game_state[st.session_state.current_player] = {
-                'my_score_game': _restored_score.get('my_score_game', 0),
-                'my_miss_game': _restored_score.get('my_miss_game', 0),
-                'my_total_score': _restored_score.get('my_total_score', 0),
-                'game_message': None,
-            }
+        _db_my_score, _db_my_miss, _db_my_total = _db_score
+        st.session_state.player_game_state[st.session_state.current_player] = {
+            'my_score_game': _db_my_score,
+            'my_miss_game': _db_my_miss,
+            'my_total_score': _db_my_total,
+            'game_message': None,
+        }
         st.rerun()
+    else:
+        _restored_score = _score_storage_component(
+            action="load", storageKey=_score_storage_key(), key="score_restore",
+        )
+        if _restored_score is not None:
+            st.session_state.score_restore_checked = True
+            if isinstance(_restored_score, dict) and _restored_score:
+                st.session_state.player_game_state[st.session_state.current_player] = {
+                    'my_score_game': _restored_score.get('my_score_game', 0),
+                    'my_miss_game': _restored_score.get('my_miss_game', 0),
+                    'my_total_score': _restored_score.get('my_total_score', 0),
+                    'game_message': None,
+                }
+            st.rerun()
 
 def get_player_state():
     """ログイン中のプレイヤーごとに得点状態を分けて保持する"""
@@ -480,15 +508,18 @@ def _reset_current_game():
     st.session_state['canvas_version'] = st.session_state.get('canvas_version', 0) + 1
     _mark_skittle_layout_dirty()
 
-def _save_own_score_to_db(score, miss):
-    """自分の得点・連続ミスをDBに保存する。board_share_partnerで組んだ相手が
-    いれば、相手側の画面がこれを読みに行くことで自分の得点が相手にも映る"""
+def _save_own_score_to_db(score, miss, total_score):
+    """自分の得点・連続ミス・累計得点をDBに保存する。board_share_partnerで組んだ
+    相手がいれば、相手側の画面がこれを読みに行くことで自分の得点が相手にも映る。
+    別ブラウザ・別端末で同じ名前でログインした時にも、ここに保存した値を
+    _load_own_score_from_dbで読み戻せば0点に戻らずに続けられる"""
     with db_conn.session as s:
         s.execute(
-            text('''INSERT INTO player_scores (player_name, score, miss, updated_at)
-                    VALUES (:name, :score, :miss, now())
-                    ON CONFLICT (player_name) DO UPDATE SET score = :score, miss = :miss, updated_at = now()'''),
-            {"name": st.session_state.current_player, "score": score, "miss": miss}
+            text('''INSERT INTO player_scores (player_name, score, miss, total_score, updated_at)
+                    VALUES (:name, :score, :miss, :total_score, now())
+                    ON CONFLICT (player_name) DO UPDATE SET
+                        score = :score, miss = :miss, total_score = :total_score, updated_at = now()'''),
+            {"name": st.session_state.current_player, "score": score, "miss": miss, "total_score": total_score}
         )
         s.commit()
 
@@ -1294,7 +1325,9 @@ if st.session_state.get('score_dirty'):
         },
         storageKey=_score_storage_key(), key="score_save",
     )
-    _save_own_score_to_db(_ps_for_save['my_score_game'], _ps_for_save['my_miss_game'])
+    _save_own_score_to_db(
+        _ps_for_save['my_score_game'], _ps_for_save['my_miss_game'], _ps_for_save['my_total_score']
+    )
     st.session_state.score_dirty = False
 
 if "opponents" not in st.session_state:
