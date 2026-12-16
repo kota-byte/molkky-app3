@@ -899,6 +899,15 @@ def _match_end_dialog():
         st.toast("試合結果を記録しました！", icon="✅")
         st.rerun()
 
+@st.dialog("得点をリセット")
+def _reset_score_confirm_dialog():
+    st.warning("現在の得点・連続ミス数と、スキットル配置（マップ）が公式の初期配置に戻ります。この操作は元に戻せません。")
+    if st.button("リセットする", type="primary", use_container_width=True):
+        _reset_current_game()
+        st.rerun()
+    if st.button("キャンセル", use_container_width=True):
+        st.rerun()
+
 # スマホでの横スクロールを防ぐ（両画面共通）
 st.markdown("""
     <style>
@@ -1590,8 +1599,7 @@ elif page == "🎯 投擲データ記録":
         col_reset, col_undo = st.columns(2)
         with col_reset:
             if st.button("🔄 得点をリセット"):
-                _reset_current_game()
-                st.rerun()
+                _reset_score_confirm_dialog()
         with col_undo:
             _undo = st.session_state.get('last_throw_undo')
             _undo_disabled = _undo is None or _undo.get('player') != st.session_state.current_player
