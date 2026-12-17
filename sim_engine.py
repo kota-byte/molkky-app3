@@ -113,17 +113,33 @@ def _angle_to_dir(angle):
     elif -112.5 <= angle <  -67.5: return 'w'
     elif  -67.5 <= angle <  -22.5: return 'nw'
 
+#  評価実験シート（スキットル配置の生座標が残っている962件）で、通常の
+#  障害物フラグが8方位とも0本（＝周囲threshold以内に何も無い）の392件を
+#  対象に、奥(n)方位だけ半径を広げて「成功以外（得点あり失敗/ガシャ）」に
+#  なった率を調べたところ、0.8m以内に奥方位のスキットルがあるかどうかで
+#  52.8%(n=53) vs 9.7%(n=339)と大きな差が出た（0.5m:61.5%/14.0%、
+#  1.0m:50.8%/8.6%でも同様の傾向）。モルックは投げたスキットル自体が的に
+#  当たった後も前に進み続けるため、的の奥にあるスキットルは手前・左右より
+#  ずっと遠くからでも巻き込まれやすい、という実際の物理に合う結果。サンプル
+#  数とのバランスで0.8mを採用（2026-12-18時点、_other_rate_forの
+#  flag_count=0の扱いに反映）
+_REAR_OBSTACLE_RADIUS_M = 0.8
+
 def get_obstacle_info(target_num, skittle_coords, threshold=0.225, skittle_diameter=0.059,
-                       close=0.2, near=0.4):
+                       close=0.2, near=0.4, rear_radius=_REAR_OBSTACLE_RADIUS_M):
     """get_obstacle_flags()とget_obstacle_proximity_counts()を1回の走査で
     まとめて計算する版（シミュレーションのホットパス用）。
     close_count/near_countは「本数」ではなく「その範囲に障害物がある方位の
     数」（同じ方角に複数本重なっていても1として数える。塞がれているかは
     方角の種類で決まるため。throw_logs側のclose_count＝8方位フラグの合計も
     方位の種類数なので、意味を揃えている）
-    戻り値は (flags辞書, close_count, near_count)"""
+    has_rearは、通常のflags（threshold基準）とは別に、奥(n)方位だけ
+    rear_radius以内に何かあるかを見た真偽値（_other_rate_for専用。
+    flags['n']はthreshold以内かどうかなのでhas_rearとは別物＝
+    flags['n']=0でもhas_rear=Trueはあり得る）
+    戻り値は (flags辞書, close_count, near_count, has_rear)"""
     if skittle_coords[target_num] is None:
-        return {}, 0, 0
+        return {}, 0, 0, False
 
     tx, ty = skittle_coords[target_num]
     dirs = ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw']
@@ -131,6 +147,7 @@ def get_obstacle_info(target_num, skittle_coords, threshold=0.225, skittle_diame
     center_threshold = threshold + skittle_diameter
     close_dirs = set()
     near_dirs = set()
+    has_rear = False
 
     co_located_nums = []
     for num, coord in skittle_coords.items():
@@ -154,12 +171,16 @@ def get_obstacle_info(target_num, skittle_coords, threshold=0.225, skittle_diame
         if dist <= center_threshold:
             flags[direction] = 1
 
+        if direction == 'n' and dist <= rear_radius:
+            has_rear = True
+
     if co_located_nums:
         _assign_colocated_dirs(target_num, co_located_nums, flags, dirs)
+        has_rear = True  # 同じマスに重なっている＝距離0なので奥方位扱いで安全側に倒す
 
     close_count = len(close_dirs) + len(co_located_nums)
     near_count = len(near_dirs - close_dirs)
-    return flags, close_count, near_count
+    return flags, close_count, near_count, has_rear
 
 def get_fall_offset():
     """倒れたスキットルの移動量を返す（dx, dy）。
@@ -178,10 +199,20 @@ def get_fall_offset():
 # 旧版(813件時点)では3本以上が17件しかなくノイズが大きいとして2本の
 # 実測値だけを上限に使っていたが、今は3本単独でも24件まで増え2本と近い
 # 値（55.7%/54.2%）になったため、2本以上をまとめた値を上限として使う
-_OTHER_RATE_BY_FLAG_COUNT = {0: 0.159, 1: 0.335}
+#
+# ただしflag_count=0は、_REAR_OBSTACLE_RADIUS_Mのコメントにある通り
+# 奥方位の離れたスキットルの有無で実際には52.8% vs 9.7%と大きく割れている
+# （0.159は両者を合わせた平均で、どちらの状況にもそのまま使うと実態から
+# ズレる）ため、0本の場合だけhas_rearで2値に分けた値を使う。1本以上は
+# まだこの分割を検証していないため、従来通りflag_countだけで決める
+_OTHER_RATE_FLAG0_WITH_REAR = 0.528  # flag_count=0 かつ奥0.8m以内にスキットルあり（n=53）
+_OTHER_RATE_FLAG0_NO_REAR = 0.097    # flag_count=0 かつ奥0.8m以内に無し（n=339）
+_OTHER_RATE_BY_FLAG_COUNT = {1: 0.335}
 _OTHER_RATE_CAP = 0.568
 
-def _other_rate_for(flag_count):
+def _other_rate_for(flag_count, has_rear=False):
+    if flag_count == 0:
+        return _OTHER_RATE_FLAG0_WITH_REAR if has_rear else _OTHER_RATE_FLAG0_NO_REAR
     return _OTHER_RATE_BY_FLAG_COUNT.get(flag_count, _OTHER_RATE_CAP)
 
 # 「得点あり失敗」のうち、別の1本だけに当たるか、複数本まとめて倒れる
@@ -484,11 +515,11 @@ def get_candidate_rates(target_num, coords_dict, df):
     ことがある。本来どんな状況でも完全ミスの余地はゼロではないので、
     1.0まで丸めて「絶対」と言い切ってしまわないよう、_SCORE_RATE_CAPで
     頭打ちにする"""
-    obs, close_count, near_count = get_obstacle_info(target_num, coords_dict)
+    obs, close_count, near_count, has_rear = get_obstacle_info(target_num, coords_dict)
     d = round(coords_dict[target_num][1] / 0.5) * 0.5
     d = max(3.0, min(10.0, d))
     rate = get_success_rate(d, obs, df, close_count, near_count)
-    other_rate = _other_rate_for(sum(obs.values()))
+    other_rate = _other_rate_for(sum(obs.values()), has_rear)
     # 的中率（rate）自体が_SCORE_RATE_CAPを超えている場合にまでそこへ丸めて
     # しまうと、得点が入る確率が的中率を下回るという逆転が起きてしまう
     # （得点が入る確率は的中率を含むので、必ずrate以上になるべき）ため、
@@ -590,7 +621,7 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
         personalize=Falseなら過去データとブレンドせず素の値を返す"""
         if num not in geom_cache:
             geom_cache[num] = get_obstacle_info(num, coords_dict)
-        obs, close_count, near_count = geom_cache[num]
+        obs, close_count, near_count, _has_rear = geom_cache[num]
         if num not in rate_key_cache:
             d = round(coords_dict[num][1] / 0.5) * 0.5
             d = max(3.0, min(10.0, d))
@@ -611,14 +642,16 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
         return partial_hit_cache[num]
 
     def get_flag_count_for(num, coords_dict):
-        """_other_rate_forに渡す「障害物フラグが立っている方位の数」の
+        """_other_rate_forに渡す「障害物フラグが立っている方位の数」と
+        「奥方位の離れたスキットルの有無(has_rear)」のタプルを返す
         キャッシュ付きラッパー。EV計算のループで同じ候補numのother_rateを
         何度も参照する（_greedy_value・pick_targetどちらからも）ため、
         geom_cache同様に盤面が動くまで使い回す"""
         if num not in flag_count_cache:
             if num not in geom_cache:
                 geom_cache[num] = get_obstacle_info(num, coords_dict)
-            flag_count_cache[num] = sum(geom_cache[num][0].values())
+            flags, _close_count, _near_count, has_rear = geom_cache[num]
+            flag_count_cache[num] = (sum(flags.values()), has_rear)
         return flag_count_cache[num]
 
     def move_skittle(coords_dict, num):
@@ -685,7 +718,7 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
             # resolve_partial_hitで正しく得点しているのに、pick_target/
             # _greedy_valueが「どの的を狙うか」を決める段階ではその得点を
             # 無視していた、という食い違いがあった）
-            other_rate = _other_rate_for(get_flag_count_for(n, coords_dict))
+            other_rate = _other_rate_for(*get_flag_count_for(n, coords_dict))
             new_score = score + n
             if new_score == 50:
                 # 簡易値(rate/(1+closeness))のスケールは0〜1（closeness=0・
@@ -769,7 +802,7 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
             # 参照）。この分岐は得点が入った扱いなので、value_missと違い
             # miss_countによるゼロ扱いの対象にはしない（＝ここで点が入れば
             # 連続ミスはリセットされ、確実な負けではなくなるため）
-            other_rate = _other_rate_for(get_flag_count_for(n, coords_dict))
+            other_rate = _other_rate_for(*get_flag_count_for(n, coords_dict))
             new_score = score + n
             if new_score == 50:
                 value_success = 1.0  # 即勝ち。_greedy_valueと同じ0〜1スケールに揃える
@@ -853,7 +886,7 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
 
         # 自分の1投目
         my_rate = get_rate_for(target_num, sim_coords)
-        my_other_rate = _other_rate_for(get_flag_count_for(target_num, sim_coords))
+        my_other_rate = _other_rate_for(*get_flag_count_for(target_num, sim_coords))
         result = random.random()
         if result < my_rate:
             ms += target_num
@@ -896,7 +929,7 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
             if turn_idx == 0:
                 # 自分のターン
                 best, rate2 = pick_target(ms, active_now, sim_coords, miss_count=mm, active_tuple=active_tuple)
-                other_rate2 = _other_rate_for(get_flag_count_for(best, sim_coords))
+                other_rate2 = _other_rate_for(*get_flag_count_for(best, sim_coords))
 
                 r2 = random.random()
                 if r2 < rate2:
@@ -931,7 +964,7 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
                 # 引きずられて人によって変わってしまうのはおかしいため）
                 opp = opp_states[turn_idx - 1]
                 opp_target, opp_rate = pick_target(opp["score"], active_now, sim_coords, personalize=False, miss_count=opp["miss"], active_tuple=active_tuple)
-                other_rate3 = _other_rate_for(get_flag_count_for(opp_target, sim_coords))
+                other_rate3 = _other_rate_for(*get_flag_count_for(opp_target, sim_coords))
 
                 r3 = random.random()
                 if r3 < opp_rate:
