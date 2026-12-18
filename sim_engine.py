@@ -201,27 +201,42 @@ def get_fall_offset():
     return dx, dy
 
 # 「成功（狙った番号だけが倒れる）」以外に何か起きる（得点あり失敗+ガシャ）
-# 確率。周囲の障害物方位数（flag_count）ごとのthrow_logs実データ（2026-12-08
-# 時点、Postgres直接集計、1047件）から算出：0本=15.9%(786件)、
-# 1本=33.5%(173件)、2本以上=56.8%(88件、2/3/4/6本をまとめて集計)。
-# 旧版(813件時点)では3本以上が17件しかなくノイズが大きいとして2本の
-# 実測値だけを上限に使っていたが、今は3本単独でも24件まで増え2本と近い
-# 値（55.7%/54.2%）になったため、2本以上をまとめた値を上限として使う
+# 確率...ではなく、「成功しなかった場合に限って」それが完全ミスではなく
+# 得点あり失敗/ガシャになる条件付き確率 P(other | not success) を持つ。
+#
+# 2026-12-18以前は無条件のP(other)をそのままrateに加算していたが、rateと
+# このP(other)はそれぞれ別の過去データ条件（距離+障害物パターン／障害物
+# 方位数）から独立に推定しているため、単純に足すと1.0を超えることが
+# あり（特に密集した的でrateも高めに出た場合）、上限でキャップするしか
+# なく、キャップに複数の候補が張り付いて比較できなくなる問題があった。
+# 「not successの場合に限った条件付き確率」に変えれば、どんなrateと
+# 組み合わせても1-(1-rate)*(1-this)は数学的に必ず0〜1に収まるため、
+# キャップ自体が不要になる（詳しくはget_candidate_ratesのdocstring参照）。
+#
+# 障害物方位数（flag_count）ごとのthrow_logs実データ（2026-12-18時点、
+# Postgres直接集計、player除くtest、1442件）から算出：
+# 0本: miss46.2%/other15.8%→条件付き25.5%(n=1082)
+# 1本: miss35.2%/other36.1%→条件付き50.6%(n=230)
+# 2本以上: miss31.4%/other68.6%→条件付き68.6%(n=130、2/3/4/5/6本まとめ）
 #
 # ただしflag_count=0は、_REAR_OBSTACLE_RADIUS_Mのコメントにある通り
-# 奥方位の離れたスキットルの有無で実際には52.8% vs 9.7%と大きく割れている
-# （0.159は両者を合わせた平均で、どちらの状況にもそのまま使うと実態から
-# ズレる）ため、0本の場合だけhas_rearで2値に分けた値を使う。1本以上は
-# まだこの分割を検証していないため、従来通りflag_countだけで決める
-_OTHER_RATE_FLAG0_WITH_REAR = 0.510  # flag_count=0 かつ奥0.8m以内にスキットルあり（3.5m除く, n=49）
-_OTHER_RATE_FLAG0_NO_REAR = 0.093    # flag_count=0 かつ奥0.8m以内に無し（3.5m除く, n=366）
-_OTHER_RATE_BY_FLAG_COUNT = {1: 0.335}
-_OTHER_RATE_CAP = 0.568
+# 奥方位の離れたスキットルの有無で条件付き確率も59.5% vs 16.5%と大きく
+# 割れている（評価実験シート、3.5m除く）ため、0本の場合だけhas_rearで
+# 2値に分けた値を使う。1本以上はまだこの分割を検証していないため、
+# 従来通りflag_countだけで決める
+_OTHER_RATE_FLAG0_WITH_REAR = 0.595  # flag_count=0 かつ奥0.8m以内にスキットルあり（3.5m除く, n=49, 条件付き）
+_OTHER_RATE_FLAG0_NO_REAR = 0.165    # flag_count=0 かつ奥0.8m以内に無し（3.5m除く, n=366, 条件付き）
+_OTHER_RATE_BY_FLAG_COUNT = {1: 0.506}
+_OTHER_RATE_FLAG2PLUS_DEFAULT = 0.686
 
 def _other_rate_for(flag_count, has_rear=False):
+    """戻り値は無条件のP(other)ではなく、P(other | 成功しなかった場合)。
+    呼び出し側はrateと単純に足してはいけない。「1 - (1-rate)*(1-戻り値)」
+    （＝成功か、成功しなかった上でさらにこの条件付き確率で得点が入るか）
+    として組み合わせること"""
     if flag_count == 0:
         return _OTHER_RATE_FLAG0_WITH_REAR if has_rear else _OTHER_RATE_FLAG0_NO_REAR
-    return _OTHER_RATE_BY_FLAG_COUNT.get(flag_count, _OTHER_RATE_CAP)
+    return _OTHER_RATE_BY_FLAG_COUNT.get(flag_count, _OTHER_RATE_FLAG2PLUS_DEFAULT)
 
 # 「得点あり失敗」のうち、別の1本だけに当たるか、複数本まとめて倒れる
 # 「ガシャ」（本数が得点）になるかの比率。0.5m以内の候補数に応じて段階的に
@@ -510,29 +525,25 @@ def get_success_rate(dist, obstacle_flags, df, close_count=0, near_count=0, pers
 
     return base
 
-_SCORE_RATE_CAP = 0.9
-
 def get_candidate_rates(target_num, coords_dict, df):
     """画面2のTOP3表示用に、target_numを狙った場合の的中率（ちょうど
     その的だけ倒れる確率）と、得点が入る確率（的中に加えて得点あり失敗・
     ガシャも含む、完全ミスにならない確率）を、シミュレーションを回さず
     現在の盤面1回分の幾何情報だけから計算する。勝利確率（run_simulationの
     試合全体の推定）とは別の軽量な補助値。
-    rateとother_rateはそれぞれ別の過去データ条件（距離+障害物パターン／
-    密着方位数）から独立に推定しているため、単純に足すと1.0を超える
-    ことがある。本来どんな状況でも完全ミスの余地はゼロではないので、
-    1.0まで丸めて「絶対」と言い切ってしまわないよう、_SCORE_RATE_CAPで
-    頭打ちにする"""
+    rateとother_rate（_other_rate_forの戻り値、P(other|not success)）は
+    別の過去データ条件（距離+障害物パターン／障害物方位数）から独立に
+    推定しているが、other_rateが「成功しなかった場合に限った」条件付き
+    確率なので、1-(1-rate)*(1-other_rate)という組み合わせ方をすれば
+    rate・other_rateがそれぞれどんな値でも結果は数学的に必ず0〜1に
+    収まる（＝的中率と得点確率の足し算が1.0を超えてキャップに複数の
+    候補が張り付き区別できなくなる、という以前の問題が構造的に起きない）"""
     obs, close_count, near_count, has_rear = get_obstacle_info(target_num, coords_dict)
     d = round(coords_dict[target_num][1] / 0.5) * 0.5
     d = max(3.0, min(10.0, d))
     rate = get_success_rate(d, obs, df, close_count, near_count)
     other_rate = _other_rate_for(sum(obs.values()), has_rear)
-    # 的中率（rate）自体が_SCORE_RATE_CAPを超えている場合にまでそこへ丸めて
-    # しまうと、得点が入る確率が的中率を下回るという逆転が起きてしまう
-    # （得点が入る確率は的中率を含むので、必ずrate以上になるべき）ため、
-    # その場合は上限をrate自身まで引き上げる
-    return rate, min(rate + other_rate, max(rate, _SCORE_RATE_CAP))
+    return rate, rate + (1 - rate) * other_rate
 
 def _non_bust_candidates(score, candidates):
     """実際の試合では、安全な（当てても50点を超えない）的がある限り、わざわざ
@@ -763,8 +774,12 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
                     value_partial = 1.0 if partial_score == 50 else _greedy_value(25, active_now, active_tuple, coords_dict, shortlist_size, personalize, depth - 1)
                 else:
                     value_partial = _greedy_value(round(partial_score), active_now, active_tuple, coords_dict, shortlist_size, personalize, depth - 1)
-            miss_rate = max(0.0, 1 - rate - other_rate)
-            ev = rate * value_success + other_rate * value_partial + miss_rate * value_miss
+            # other_rateは_other_rate_forの戻り値＝P(other|not success)なので、
+            # 「成功」か「成功しなかった上でさらにother_rateで得点」かの
+            # 2段階として展開する（根拠はget_candidate_ratesのdocstring参照）
+            other_contribution = (1 - rate) * other_rate
+            miss_rate = (1 - rate) * (1 - other_rate)
+            ev = rate * value_success + other_contribution * value_partial + miss_rate * value_miss
             if ev > best:
                 best = ev
         greedy_memo[memo_key] = best
@@ -841,8 +856,9 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
                     value_partial = 1.0 if partial_score == 50 else _greedy_value(25, active_now, active_tuple, coords_dict, shortlist_size, personalize)
                 else:
                     value_partial = _greedy_value(round(partial_score), active_now, active_tuple, coords_dict, shortlist_size, personalize)
-            miss_rate = max(0.0, 1 - rate - other_rate)
-            ev = rate * value_success + other_rate * value_partial + miss_rate * value_miss
+            other_contribution = (1 - rate) * other_rate
+            miss_rate = (1 - rate) * (1 - other_rate)
+            ev = rate * value_success + other_contribution * value_partial + miss_rate * value_miss
             if ev > best_ev:
                 best_ev = ev
                 best_n = n
@@ -905,7 +921,7 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
                 continue
             elif ms > 50:
                 ms = 25
-        elif result < my_rate + my_other_rate:
+        elif result < my_rate + (1 - my_rate) * my_other_rate:
             mm = 0
             delta = resolve_partial_hit(target_num, sim_coords, move_skittle)
             if delta > 0:
@@ -949,7 +965,7 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
                         break
                     elif ms > 50:
                         ms = 25
-                elif r2 < rate2 + other_rate2:
+                elif r2 < rate2 + (1 - rate2) * other_rate2:
                     mm = 0
                     delta2 = resolve_partial_hit(best, sim_coords, move_skittle)
                     if delta2 > 0:
@@ -983,7 +999,7 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
                         break
                     elif opp["score"] > 50:
                         opp["score"] = 25
-                elif r3 < opp_rate + other_rate3:
+                elif r3 < opp_rate + (1 - opp_rate) * other_rate3:
                     opp["miss"] = 0
                     delta3 = resolve_partial_hit(opp_target, sim_coords, move_skittle)
                     if delta3 > 0:
