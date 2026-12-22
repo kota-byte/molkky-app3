@@ -686,8 +686,8 @@ carried_numbers = {}        # {digit_slots の添字: 番号}。アプリ側で�
 last_pushed_layout = None   # このプログラムが最後にアプリへ送った盤面 [{"n", "x", "y"}, ...]（アプリ側で番号を入れ替えたかを見分ける比較元）
 manual_corrections = []     # アプリ側で番号を入れ替えたスキットル [{"n", "x", "y"}, ...]。動くまで（その位置にいる間）毎回引き継ぐ
 carried_refs = set()        # carried_numbers から ref_boxes に引き継いだ添字。読み直し・重複チェックの対象から外す
-ref_system_decided = {}     # {ref_boxes の添字: (番号, 平均確率)}。引き継ぎで上書きする前の、システム自身の数字認識の結果
-                            #   （評価実験用の記録はこちらを使う。アプリ側で直した番号ではなく、カメラが実際に読んだ番号を残すため）
+ref_system_decided = {}     # {ref_boxes の添字: (番号, 平均確率)}。引き継ぎを一切無視した、システム単独の数字認識・割り当ての結果
+                            #   （評価実験用の記録はこちらを使う。アプリ側で直した番号の影響を、引き継いでいない枠も含めて受けないため）
 split_logged = False        # この静止モードで、2本がまとまった枠を分けたことをもうログに出したか
 map_items = None
 map_dirty = False
@@ -928,8 +928,9 @@ def make_eval_record(frame, frame_count, boxes, labels_for_eval, flat):
       detections : このフレームで検出した立っている枠すべて（番号なしの枠＝誤検出の候補も含む）と、付けた番号
       flat       : 横長の枠（静止モードでは普通は無い）
       map        : 真上マップに描いた番号と位置（番号が決まった時点の枠から求めたもの）
-    番号は ref_system_decided（システム自身が読み取った番号。アプリから引き継いだ番号で上書きする前のもの）から取る。
-    盤面・アプリへの送信はアプリ側の修正を優先するが、評価実験で測りたいのはカメラ自身の読み取り精度のため、こちらは分けている
+    番号は ref_system_decided（引き継ぎを一切無視した、システム単独の割り当て）から取る。
+    盤面・アプリへの送信はアプリ側の修正（入れ替え）を優先するが、評価実験で測りたいのはカメラ自身の精度のため、
+    引き継いだ枠だけでなく、引き継ぎで空き番号が変わる他の枠も含めて、盤面とは独立に割り当てている
     """
     # 番号ごとの平均確率（数字で番号を決めたときだけ。公式配置の並びで付けたときは None）
     prob_of = {}
@@ -1178,14 +1179,29 @@ def assign_late_numbers(img, boxes, pairs):
     left = [n for n in free_nums if n not in {num for _, num, _ in choices}]
     if len(hidden) == 1 and len(left) == 1:
         choices.append((hidden[0], left[0], float("nan")))
+    # 評価データ用の番号: 盤面の空き番号ではなく、評価データ側（引き継ぎを無視した割り当て）の空き番号から選ぶ。
+    # 番号を付ける枠そのものは盤面と同じ。空き番号が盤面と同じ（引き継ぎで食い違っていない）なら盤面と同じ番号
+    eval_used = {n for n, _ in ref_system_decided.values()}
+    eval_free = [n for n in sorted(idx_to_number.values()) if n not in eval_used]
+    eval_of = {}   # id(候補) → (番号, 確率)
+    if eval_free == free_nums:
+        eval_of = {id(c): (num, None if np.isnan(p) else p) for c, num, p in choices}
+    elif choices and eval_free:
+        read_choices = [c for c, _, p in choices if not np.isnan(p)]
+        if read_choices:
+            avg_e = np.array([[np.mean([pr.get(n, 0.0) for pr in c["probs"]]) for n in eval_free] for c in read_choices])
+            for r, c in zip(*linear_sum_assignment(-avg_e)):
+                eval_of[id(read_choices[r])] = (eval_free[c], float(avg_e[r, c]))
+        left_e = [n for n in eval_free if n not in {v[0] for v in eval_of.values()}]
+        hidden_choices = [c for c, _, p in choices if np.isnan(p)]
+        if len(hidden_choices) == 1 and len(left_e) == 1:
+            eval_of[id(hidden_choices[0])] = (left_e[0], None)
     added = []
     for cand, num, p in choices:
         j = len(ref_boxes)
         ref_boxes.append((num, cand["box"].copy()))
-        # 評価実験用の記録も盤面と同じ番号を使う（ここでの割り当てはcarried_numbersが
-        # 既に使った番号を除いた上でのシステム自身の判断であり、盤面の結論そのものなので、
-        # 評価データも同じ値にする。「引き継ぎ」自体はここでは発生しない）
-        ref_system_decided[j] = (num, None if np.isnan(p) else p)
+        if id(cand) in eval_of:
+            ref_system_decided[j] = eval_of[id(cand)]
         if np.isnan(p):     # 隠れている枠: 読み直しの確率の平均に入れず、以後も読まない
             hidden_refs.add(j)
         else:
@@ -1200,6 +1216,25 @@ def assign_late_numbers(img, boxes, pairs):
         print(f"➕ {now_str()} 後から検出された枠に {num}番を付けました"
               f"（{how}, {pos_text(cand['box'])}, 検出確信度 {float(cand['box'][4]):.2f}）")
     return added
+
+
+def carry_corrections_to_slots(slot_idx):
+    """digit_slots のうち slot_idx の枠を、まだ引き継いでいない「アプリ側で入れ替えた」スキットル
+    （manual_corrections）と位置で対応付け、APP_MATCH_TOLERANCE_M 以内なら carried_numbers に入れる。
+    読み始めのフレームで見逃していて後から加わった枠も引き継げるよう、枠が加わるたびに呼ぶ。
+    1つの番号は1つの枠にしか付けない（ハンガリアン法・引き継ぎ済みの番号は除く）ので重複しない"""
+    slot_idx = [j for j in slot_idx if j not in carried_numbers]
+    used = set(carried_numbers.values())
+    cands = [c for c in manual_corrections if int(c["n"]) not in used]
+    if not slot_idx or not cands or H is None:
+        return
+    pts = np.array([field_point(digit_slots[j]) for j in slot_idx])
+    pts[:, 0] -= fm.FIELD_WIDTH_M / 2.0
+    app_pts = np.array([(c["x"], c["y"]) for c in cands])
+    dist = np.hypot(pts[:, None, 0] - app_pts[None, :, 0], pts[:, None, 1] - app_pts[None, :, 1])
+    for r, c in zip(*linear_sum_assignment(dist)):
+        if dist[r, c] <= APP_MATCH_TOLERANCE_M:
+            carried_numbers[slot_idx[r]] = int(cands[c]["n"])
 
 
 def decide_from_windows(exclude_numbers=None, windows=None):
@@ -1294,25 +1329,7 @@ def process(frame, frame_count=0):
                     if new_swaps:
                         print(f"✏️ {now_str()} アプリ側で番号が入れ替えられていました: "
                               + ", ".join(str(c["n"]) for c in sorted(new_swaps, key=lambda c: c["n"])))
-                    if manual_corrections and len(digit_slots):
-                        pts = np.array([field_point(b) for b in digit_slots])
-                        pts[:, 0] -= fm.FIELD_WIDTH_M / 2.0
-                        app_pts = np.array([(c["x"], c["y"]) for c in manual_corrections])
-                        dist = np.hypot(pts[:, None, 0] - app_pts[None, :, 0], pts[:, None, 1] - app_pts[None, :, 1])
-                        rows, cols = linear_sum_assignment(dist)
-                        for i, c in zip(rows, cols):
-                            if dist[i, c] <= APP_MATCH_TOLERANCE_M:
-                                carried_numbers[i] = int(manual_corrections[c]["n"])
-                        # 今の位置に見つからなかった入れ替え＝そのスキットルは動いた（倒れた）ので、もう引き継がない
-                        still = set(int(n) for n in carried_numbers.values())
-                        manual_corrections[:] = [c for c in manual_corrections if int(c["n"]) in still]
-                        counts = Counter(carried_numbers.values())
-                        dup_nums = {num for num, cnt in counts.items() if cnt > 1}
-                        if dup_nums:
-                            for i in [i for i, num in carried_numbers.items() if num in dup_nums]:
-                                del carried_numbers[i]
-                            print(f"⚠️ {now_str()} 引き継ぎ元の番号が重複していたため取り消しました: "
-                                  + ", ".join(str(n) for n in sorted(dup_nums)))
+                    carry_corrections_to_slots(range(len(digit_slots)))
                 slot_pairs = match_boxes(boxes, digit_slots)
                 to_read = []   # この処理で読む [(枠, スロットの添字), ...]（あとでまとめて1回で読む）
                 for i, j in slot_pairs:
@@ -1322,43 +1339,42 @@ def process(frame, frame_count=0):
                     slot_confs.setdefault(j, []).append(float(boxes[i][4]))
                 # 読み始めのフレームで見逃していた枠（遠くて小さいスキットルなど）も、現れた時点から読む対象に加える
                 matched_now = {i for i, _ in slot_pairs}
+                new_slots = []
                 for i in range(len(boxes)):
                     if i not in matched_now:
                         j = len(digit_slots)
                         digit_slots = np.vstack([digit_slots, boxes[i:i + 1]])
                         to_read.append((boxes[i], j))
                         slot_confs.setdefault(j, []).append(float(boxes[i][4]))
+                        new_slots.append(j)
+                # 後から加わった枠も、アプリ側で入れ替えたスキットルの位置にあれば引き継ぐ
+                carry_corrections_to_slots(new_slots)
                 read_into_windows(frame, to_read)
                 digit_read_left -= 1
                 if digit_read_left == 0:
+                    # 読み取りの間にどの枠の位置にも見つからなかった入れ替え＝そのスキットルは動いた（倒れた）ので、もう引き継がない
+                    still = set(carried_numbers.values())
+                    manual_corrections[:] = [c for c in manual_corrections if int(c["n"]) in still]
                     # 読めた回数が少なすぎる枠（一瞬だけの誤検出など）は番号を決める対象から外す
                     digit_windows = {j: w for j, w in digit_windows.items() if len(w) >= SLOT_MIN_READS}
-                    # 引き継ぎを一切考慮しない、システム単独での読み取り結果。引き継いだ枠
-                    # 自身が「もし引き継がず独立に読んだらどうだったか」を評価データに残す
-                    # ためだけに使う（非引き継ぎの枠の結論には使わない。使うと空き番号
-                    # プールの違いで盤面と評価データの結論がズレる可能性があるため）
+                    # 評価実験用: 引き継ぎを一切考慮しない、システム単独での割り当て（引き継いだ枠も含めた
+                    # 全部の枠で1回だけハンガリアン法をするので、評価データの中で番号は重複しない）
                     system_decided = decide_from_windows()
+                    # 盤面用: 引き継いだ番号を除いた残りを、引き継いでいない枠に割り当てる
                     board_windows = {j: w for j, w in digit_windows.items() if j not in carried_numbers}
                     decided = decide_from_windows(exclude_numbers=set(carried_numbers.values()), windows=board_windows)
                     order = sorted(decided)
                     ref_boxes = [(decided[j][0], digit_slots[j].copy()) for j in order]
-                    # 評価実験用の記録も盤面と同じ番号を使う（視聴者に見せるマップが正しいことを
-                    # 証明するためのデータなので、盤面と評価データは基本的に同じであるべき）
-                    ref_system_decided = {k: decided[j] for k, j in enumerate(order)}
-                    decided_numbers = {decided[j][0] for j in order}   # 非引き継ぎ枠が既に使っている番号
                     carried_refs.clear()
+                    ref_order = list(order)   # ref_boxes の添字 k → digit_slots の添字 j
                     for j, num in carried_numbers.items():
-                        k = len(ref_boxes)
-                        carried_refs.add(k)
+                        carried_refs.add(len(ref_boxes))
                         ref_boxes.append((num, digit_slots[j].copy()))
-                        # 引き継いだ枠だけは、盤面の番号（アプリ由来）ではなく、システムが
-                        # 独立に読んだ結果を評価データに残す（読めなかった時、または非引き継ぎ枠の
-                        # 番号と衝突する時はNone＝残さない。system_decided は carried_numbers を
-                        # 除外せずに計算しているので、decided とは別の番号プールになり、
-                        # 両者がたまたま同じ番号になる＝評価データで番号が重複することがあるため）
-                        if j in system_decided and system_decided[j][0] not in decided_numbers:
-                            ref_system_decided[k] = system_decided[j]
-                    digit_windows = {k: digit_windows[j] for k, j in enumerate(order)}
+                        ref_order.append(j)
+                    # 評価データは盤面（引き継ぎ）とは独立に、システム単独の割り当てをそのまま使う
+                    ref_system_decided = {k: system_decided[j] for k, j in enumerate(ref_order) if j in system_decided}
+                    # 引き継いだ枠の読み取りも残す（盤面には使わないが、評価データの読み直しに使う）
+                    digit_windows = {k: digit_windows[j] for k, j in enumerate(ref_order) if j in digit_windows}
                     checks_since_decided = 0
                     print(f"🔢 {now_str()} 数字認識（{DIGIT_READ_CHECKS} 回の平均）で番号を決めました:")
                     for j in sorted(order, key=lambda j: decided[j][0]):
@@ -1381,10 +1397,11 @@ def process(frame, frame_count=0):
                 if not formation_fill_enabled and classifier is not None and digit_windows:
                     checks_since_decided += 1
                     if checks_since_decided % REREAD_CHECKS == 0:
-                        read_into_windows(frame, [(boxes[i], j) for i, j in pairs
-                                                   if j not in hidden_refs and j not in carried_refs])
+                        # 引き継いだ枠も読む（盤面には使わず、評価データの割り当てにだけ使う）
+                        read_into_windows(frame, [(boxes[i], j) for i, j in pairs if j not in hidden_refs])
                         decided = decide_from_windows(
-                            exclude_numbers={ref_boxes[j][0] for j in (carried_refs | hidden_refs)})
+                            exclude_numbers={ref_boxes[j][0] for j in (carried_refs | hidden_refs)},
+                            windows={j: w for j, w in digit_windows.items() if j not in carried_refs})
                         changed = [(j, ref_boxes[j][0], num) for j, (num, _) in decided.items()
                                    if num != ref_boxes[j][0]]
                         if changed:
@@ -1395,9 +1412,15 @@ def process(frame, frame_count=0):
                             map_dirty = True
                             print(f"🔁 {now_str()} 読み直しで番号が変わりました: "
                                   + ", ".join(f"{old}番→{new}番" for _, old, new in changed))
-                        # 引き継ぎではない枠はシステム自身の読み取り結果も最新のものに更新する（評価実験用の記録のため）
-                        for j, dp in decided.items():
-                            ref_system_decided[j] = dp
+                        # 評価データも読み直す。引き継ぎを無視して全部の枠で割り当て直す（盤面とは独立）。
+                        # 除くのは、隠れている枠に消去法で付けた評価データ側の番号だけ
+                        eval_decided = decide_from_windows(
+                            exclude_numbers={ref_system_decided[j][0] for j in hidden_refs if j in ref_system_decided})
+                        for j in digit_windows:
+                            if j in eval_decided:
+                                ref_system_decided[j] = eval_decided[j]
+                            else:
+                                ref_system_decided.pop(j, None)
                 # 番号が決まった後に現れた番号なしの枠に、空いている番号を付ける（数字で番号を決めた静止モードのとき）
                 if not formation_fill_enabled and classifier is not None and map_items is not None:
                     pairs = pairs + assign_late_numbers(frame, boxes, pairs)
