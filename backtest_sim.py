@@ -24,7 +24,9 @@ sim_engine.py のモデルが実際の結果をどれだけ当てられている
 から作っているため、その部分は「学習に使ったデータでの評価」になっていることに注意
 （絶対値よりも、パラメータを変えたときの前後比較に使う）。
 
-kota（実験者）の投擲は、デフォルトで除外する（--include-kota で含める）。
+kota（実験者）の投擲もデフォルトで含める（モデルの調整・検証には実際の投擲データとして
+使ってよい。評価実験の被験者としての集計ではないため）。被験者だけで見たいときは
+--exclude-kota を付ける。
 
 使い方:
   python backtest_sim.py
@@ -194,7 +196,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--win", action="store_true", help="勝率のバックテストも行う（時間がかかる）")
     ap.add_argument("--n-sim", type=int, default=300, help="勝率計算の1投あたりの試行回数（デフォルト300）")
-    ap.add_argument("--include-kota", action="store_true", help="実験者kotaの投擲も含める")
+    ap.add_argument("--exclude-kota", action="store_true", help="実験者kotaの投擲を除く（被験者だけで見るとき）")
     ap.add_argument("--csv", help="1投ごとの予測と結果をCSVに書き出す")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
@@ -218,7 +220,7 @@ def main():
     rows = []
     for t in throws:
         player = t["ユーザーID"]
-        if player == "kota" and not args.include_kota:
+        if player == "kota" and args.exclude_kota:
             skipped["kota（実験者）"] += 1
             continue
         coords = parse_coords(t["スキットル配置"])
