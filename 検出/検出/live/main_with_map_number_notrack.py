@@ -7,6 +7,9 @@ movie/main_with_map_number_notrack.py のリアルタイム（カメラ）版。
     python main_with_map_number_notrack.py       # カメラ0番
     python main_with_map_number_notrack.py 1     # カメラ1番
     python main_with_map_number_notrack.py a.mp4 # 動画ファイルをライブと同じ速さで流す（動作確認用）
+    python main_with_map_number_notrack.py --game 3     # 試合番号を指定する（試合の途中で起動し直したとき）
+    試合番号は、指定しなければ自動で数える（同じ日に、評価用の記録を1件以上保存した起動の数 + 1）。
+    評価用の記録の写真の名前は <日付>_g<試合番号>_<連番>_f<フレーム番号>.png（例: 20261215_g03_0001_f000455.png）
 
 movie 版との違い:
   - 映像の取り込み・表示と、検出・番号付けを別のスレッドで動かす。
@@ -19,7 +22,7 @@ movie 版との違い:
   - 処理の間隔をフレーム数（PROCESS_EVERY）ではなく秒（PROCESS_INTERVAL_SEC）で決める。
     カメラのフレームの間隔は一定とは限らないため。
   - 時刻の表示は、起動してからの秒数。
-  - 動画の保存は SAVE_VIDEO で切り替える（今は保存する設定）。保存するのはカメラの元の映像（枠などを描かないもの）で、
+  - 動画の保存は SAVE_VIDEO で切り替える（今は保存しない設定）。保存するのはカメラの元の映像（枠などを描かないもの）で、
     あとで movie 版で処理し直せる。
   - 評価実験用の記録は SAVE_EVAL で切り替える（静止モードの結果と元のフレームを保存。採点は evaluate_snapshots.py）。
     最初の静止モード（初期配置）は記録しない。2回目の静止モードから記録する。
@@ -35,19 +38,21 @@ movie 版との違い:
     det_backend.py（検出を PyTorch / OpenVINO のどちらで動かすか。movie/det_backend.py と同じもの）
     camera.py（カメラの開き方）/ homography_5m.npy（live/calibrate_5m.py でカメラの映像から作る）
 """
+import glob
 import json
 import os
 import platform
 import queue
+import re
 import sys
 import threading
 import time
 import traceback
 import urllib.request
-from collections import deque, Counter
+from collections import Counter, deque
 
 try:
-    import winsound   # Windows専用。PCのスピーカーからも検知音を鳴らすため（他のOSでは鳴らさない）
+    import winsound
 except ImportError:
     winsound = None
 
@@ -71,11 +76,24 @@ from camera import CAM_FPS, LatestFrameReader, open_source
 # ==========================================
 # 設定
 # ==========================================
-SOURCE = sys.argv[1] if len(sys.argv) > 1 else "0"   # カメラ番号、または動画ファイルのパス
+_args = sys.argv[1:]
+GAME_ARG = None   # --game で指定した試合番号（指定しなければ None = 自動で数える）
+if "--game" in _args:
+    _i = _args.index("--game")
+    try:
+        GAME_ARG = int(_args[_i + 1])
+    except (IndexError, ValueError):
+        sys.exit("エラー: --game の後ろに試合番号（1〜99）を書いてください（例: --game 3）")
+    if not 1 <= GAME_ARG <= 99:
+        sys.exit(f"エラー: 試合番号は 1〜99 にしてください（今: {GAME_ARG}）")
+    del _args[_i:_i + 2]
+SOURCE = _args[0] if _args else "0"   # カメラ番号、または動画ファイルのパス
 
 MODEL_DIR = os.path.join(LIVE_DIR, "..", "推論モデル")         # モデルはすべてここに置く
-DET_MODEL = os.path.join(MODEL_DIR, "molkky_2stage_real_v12_synth_v6.pt")   # スキットル本体の検出
-CLS_MODEL = os.path.join(MODEL_DIR, "classifier_real_fixed_v3_from_synth_fixed_v1.pt")      # 番号分類（ResNet18）
+DET_MODEL = os.path.join(MODEL_DIR, "molkky_2stage_real_v15_synth_v6_1920_1920.pt")   # スキットル本体の検出
+# 番号分類（ResNet18）。晴れ対策の拡張（ABC）で学習したもの。下の DIGIT_ENHANCE = "auto" と組み合わせて使う
+# v4 = v3 に 12/8〜12/12 の15試合の写真を足したもの（v3 は classifier_real_fixed_v3_from_synth_fixed_v1_ts_augABC.pt）
+CLS_MODEL = os.path.join(MODEL_DIR, "classifier_real_fixed_v4_from_synth_fixed_v1_ts_augABC.pt")
 # 検出（YOLO）をどれで動かすか（det_backend.py）
 #   "openvino_gpu" … Intel の内蔵 GPU（ノート PC の Iris Xe など）。ノート PC では PyTorch(CPU) の約2倍速い
 #   "openvino_cpu" … OpenVINO で CPU
@@ -84,6 +102,16 @@ CLS_MODEL = os.path.join(MODEL_DIR, "classifier_real_fixed_v3_from_synth_fixed_v
 # 使えない PC（openvino が無い、Intel の GPU が無い）では PyTorch で動かす。数字の分類はいつも PyTorch
 DET_BACKEND = "openvino_gpu"
 H_FILE = os.path.join(LIVE_DIR, "homography_5m.npy")    # live/calibrate_5m.py でカメラの映像から作る
+
+# アプリ（Streamlit）への盤面送信。環境変数 MOLKKY_DB_URL が無ければ送信しない
+APP_PLAYER_NAME = os.environ.get("MOLKKY_PLAYER_NAME", "kota")
+print(f"👤 送信先プレイヤー: {APP_PLAYER_NAME}"
+      + ("（環境変数 MOLKKY_PLAYER_NAME 未設定のため既定値）" if "MOLKKY_PLAYER_NAME" not in os.environ else ""))
+APP_DB_URL = os.environ.get("MOLKKY_DB_URL")
+if APP_DB_URL is None:
+    print("⚠️ 環境変数 MOLKKY_DB_URL が未設定のため、アプリへの座標送信は無効です。")
+NTFY_TOPIC = os.environ.get("MOLKKY_NTFY_TOPIC", "molkky-kota-layout-detect-7f3a91")
+APP_MATCH_TOLERANCE_M = 0.1   # アプリ側の盤面で位置を対応付けるときの許容距離（これより近ければ同じスキットルとみなす）
 
 DISPLAY_WIDTH = 1280
 DISPLAY_HEIGHT = 720
@@ -94,7 +122,8 @@ DISPLAY_HEIGHT = 720
 PROCESS_INTERVAL_SEC = 0.5
 LOG_INTERVAL_SEC = None     # コンソールに状況（モード・本数・fps）を出す間隔（秒）。None なら出さない（movie 版と同じログ）
 
-# True にすると、カメラの元の映像（枠や番号・マップを描いていないもの）を OUTPUT_DIR/live_<日時>_raw.mp4 に保存する。
+# True にすると、カメラの元の映像（枠や番号・マップを描いていないもの）を live_<日時>_raw.mp4 として保存する。
+# 保存先は、SAVE_EVAL が True なら評価用のフォルダ OUTPUT_DIR/eval_<日時>_g<試合番号>/ の中、False なら OUTPUT_DIR。
 # 届いたフレームを1枚も捨てずに保存するので、誤検知で静止モードに切り替わらず評価用の記録が残らなかったときも、
 # あとで movie 版（INPUT_VIDEO_PATH にこの動画を指定）で処理し直せる。動画ファイルを流して動かしたときは保存しない。
 # CPU を使うので、本番で不要なら False
@@ -103,16 +132,17 @@ SAVE_VIDEO = False
 #   "inset"    : 枠と番号を描いた映像の左側（検出をしない範囲）に真上マップを重ねる。ウィンドウは1つ
 #   "separate" : 重ねない。マップだけのウィンドウを別に出す
 VIDEO_LAYOUT = "inset"
-OUTPUT_DIR = r"C:\MolkkyCameraOutput"   # 動画の保存先。生動画が数GB〜数十GB溜まるため、OneDriveで
-                                         # 同期されるプロジェクト内（live の中）には置かない。
-                                         # テザリング時にアップロード分がモバイルデータを圧迫するのを防ぐ
+OUTPUT_DIR = os.path.join(LIVE_DIR, "output")   # 動画の保存先（プログラムと混ざらないよう、live の中の別フォルダ。無ければ作る）
 VIDEO_CRF = 18              # 保存する動画の画質（小さいほどきれい・大きいファイル）。処理し直しに使うので、少しきれいめにしている
 
-# 評価実験用の記録。True にすると OUTPUT_DIR/eval_<日時>/ に次のものを保存する（evaluate_snapshots.py で採点する）
+# 評価実験用の記録。True にすると OUTPUT_DIR/eval_<日時>_g<試合番号>/ に次のものを保存する（evaluate_snapshots.py で採点する）
 #   run_info.json     … 実行したときの設定・モデル・PC・変換行列
 #   homography.npy    … そのとき使った変換行列のコピー
-#   snapshots.jsonl   … 1つの盤面（静止モード）につき1行。そのときのシステムの結果（枠・番号・確率・実寸の座標）
+#   snapshots.jsonl   … 1つの盤面（静止モード）につき1行。そのときのシステムの結果（枠・番号・確率・実寸の座標・彩度と前処理の強さ）
 #   frames/*.png      … そのとき処理したフレーム（枠を描いていない元の映像）。これに手動で正解を付ける
+#                       名前は <日付>_g<試合番号>_<連番>_f<フレーム番号>.png（試合番号は上の使い方を参照）
+#   フォルダの名前は eval_<日時>_g<試合番号>
+#   live_<日時>_raw.mp4 … カメラの元の映像（SAVE_VIDEO が True でカメラのとき）
 # 保存するのは、投擲モードに切り替わる直前（盤面の最後の状態）の1枚だけ。自動で切り替わったときは、
 # 真上マップと同じく ROLLBACK_SEC 秒前（モルックが当たる前）のもの。番号が決まる前に終わった静止モードは保存しない。
 #   event: "before_throw"（自動で投擲へ）/ "manual_throw"（[t] で投擲へ）/ "manual_static"（静止中に [s]）/ "end"（静止のまま終了）
@@ -153,6 +183,17 @@ DIGIT_DX_RATIO = -0.015
 DIGIT_DY_RATIO = 0.603
 DIGIT_SIZE_RATIO = 0.577
 
+# 晴れ対策の前処理（movie 版・picture 版と同じ。学習ノートブック train_2stage_number_sunny.ipynb とも同じ値）
+#   "auto" … 映像全体の彩度で晴れ・曇りを判断し、晴れほど強く「center（中央を基準に明暗を広げる）」をかける。
+#            晴れのときは「center」と「center→彩度下げ」の2枚を読んで確率を平均する。曇りでは何もしない
+#   None   … 何もしない（以前と同じ）
+DIGIT_ENHANCE = "auto"
+AUTO_SAT_LO = 50.0          # 彩度がこれ以下なら何もしない（曇り）
+AUTO_SAT_HI = 90.0          # これ以上なら center を最大の強さでかける（晴れ）。間は直線的に強くする
+AUTO_SAT_TARGET = 35.0      # 彩度下げで、この彩度（曇りくらい）にする
+CENTER_FRAC = 0.5           # center: 切り抜きの中央のこの割合の範囲から基準を取る
+STRETCH_PERCENTILE = (2, 98)
+
 # モードの切り替え・番号付け（movie 版と同じ。「回」は処理した回数）
 STATIC_MODE_MIN_ASPECT_RATIO = 1.3
 N_SKITTLES = 12
@@ -163,8 +204,12 @@ TO_THROW_CHECKS = 2         # 静止→投擲：「横長の枠がある」「�
 TO_STATIC_SEC = 2.0         # 投擲→静止：「横長の枠なし・本数が範囲内・止まっている」がこの秒数続いたら（0.5 秒間隔で4回。以前の 0.25 秒間隔・1.0 秒と同じ回数）
 STILL_IOU = 0.5             # 「止まっている」：最初のフレームの枠とこの IoU 以上で重なれば同じ位置。
                             # 対応の取れない枠（見逃し・誤検出・動いた枠）は、どちら側も COUNT_TOLERANCE 本まで許す
-ROLLBACK_SEC = 2.0          # 静止→投擲の自動切り替え時に、番号付きの枠とマップをこの秒数前に戻す（0.5 秒間隔で4回分。以前と同じ回数）
-DIGIT_READ_CHECKS = 8       # 2回目以降の静止モードに入った直後、この回数だけ数字を読む（0.5 秒間隔で約4秒）
+# [s] で手動で静止モードにした後、この秒数は自動で投擲モードに戻さない（[t] では戻せる）。
+# 誤検知（横長の枠・本数のずれ）で投擲モードのままだったときに、[s] で静止にしてもすぐ戻されないように。
+# この間に数字を読んで番号を決め、盤面を記録できる。0 なら待たない（以前と同じ）
+MANUAL_STATIC_HOLD_SEC = 10.0
+ROLLBACK_SEC = 2.0         # 静止→投擲の自動切り替え時に、番号付きの枠とマップをこの秒数前に戻す（0.5 秒間隔で4回分。以前と同じ回数）
+DIGIT_READ_CHECKS = 4       # 2回目以降の静止モードに入った直後、この回数だけ数字を読む（0.5 秒間隔で約2秒。以前は 8 回）
 REREAD_SEC = 1.0            # 番号を決めた後、静止中にこの秒数ごとに読み直す
 DIGIT_WINDOW = None         # 平均する回数。None なら今の静止モードで読んだ全部
 # 遅れて検出されたスキットル（遠くへ飛んで小さく写るものなど）にも番号を付ける
@@ -177,30 +222,7 @@ MATCH_MAX_DIST_RATIO = 1.0  # 位置での対応付け：枠の上端の中央�
 TO_STATIC_CHECKS = max(1, round(TO_STATIC_SEC / PROCESS_INTERVAL_SEC))
 ROLLBACK_CHECKS = max(1, round(ROLLBACK_SEC / PROCESS_INTERVAL_SEC))
 REREAD_CHECKS = max(1, round(REREAD_SEC / PROCESS_INTERVAL_SEC))
-
-# ==========================================
-# アプリ（Streamlit）への送信設定
-# ==========================================
-# このカメラの配置結果を反映する、アプリにログインしているプレイヤー名。
-# そのプレイヤーが「盤面を共有する相手」を選んでいれば、2人共通の盤面として送られる。
-# 評価実験で被験者ごとにログインするプレイヤーが変わるため、環境変数
-# MOLKKY_PLAYER_NAME で実行のたびに切り替えられるようにする（未設定時は
-# これまで通り"kota"）
-APP_PLAYER_NAME = os.environ.get("MOLKKY_PLAYER_NAME", "kota")
-print(f"👤 送信先プレイヤー: {APP_PLAYER_NAME}"
-      + ("（環境変数 MOLKKY_PLAYER_NAME 未設定のため既定値）" if "MOLKKY_PLAYER_NAME" not in os.environ else ""))
-# 接続文字列は環境変数 MOLKKY_DB_URL に設定しておく（このファイルには書かない）
-APP_DB_URL = os.environ.get("MOLKKY_DB_URL")
-if APP_DB_URL is None:
-    print("⚠️ 環境変数 MOLKKY_DB_URL が未設定のため、アプリへの座標送信は無効です。")
-
-# 投げる位置がPC・カメラから数十m以上離れていて、画面を見ても検知できたか
-# 分からないため、盤面をアプリへ送信できた瞬間にntfy（https://ntfy.sh/）経由で
-# スマホへプッシュ通知する。アカウント登録不要で、スマホのntfyアプリでこの
-# トピック名を購読するだけで受け取れる。他人に推測されると通知を横取りされうる
-# （中身は「配置を検知しました」だけで実害は小さいが）ので、必要なら環境変数
-# MOLKKY_NTFY_TOPIC で別の名前に変えられるようにしてある
-NTFY_TOPIC = os.environ.get("MOLKKY_NTFY_TOPIC", "molkky-kota-layout-detect-7f3a91")
+MANUAL_HOLD_CHECKS = max(0, round(MANUAL_STATIC_HOLD_SEC / PROCESS_INTERVAL_SEC))
 
 # ==========================================
 # 1. モデル
@@ -230,6 +252,7 @@ classifier, idx_to_number = None, None
 if os.path.exists(CLS_MODEL):
     classifier, idx_to_number = load_classifier(CLS_MODEL, device)
     print(f"🔢 数字分類モデル: {CLS_MODEL}")
+    print(f"🌗 晴れ対策の前処理: {DIGIT_ENHANCE or 'なし'}")
 else:
     print(f"⚠️ {CLS_MODEL} が見つからないため、数字認識は無効にします（初期配置の並びだけで番号を付けます）。")
 
@@ -262,10 +285,55 @@ if not cap.isOpened():
     sys.exit(f"エラー: 映像を開けませんでした → {SOURCE}")
 SOURCE_FPS = cap.get(cv2.CAP_PROP_FPS) or CAM_FPS
 stamp = time.strftime("%Y%m%d_%H%M%S")   # 保存するファイルの名前に付ける日時
-# 元の映像の保存（カメラのときだけ）。読み込みのスレッドで、届いたフレームをすべてそのまま書き出す
-RAW_VIDEO_PATH = os.path.join(OUTPUT_DIR, f"live_{stamp}_raw.mp4") if SAVE_VIDEO and is_camera else None
+
+
+def _saved_eval_dirs(day):
+    """その日の評価用フォルダのうち、記録を1件以上保存したもの（動作確認で何も保存しなかった起動は数えない）"""
+    out = []
+    for d in sorted(glob.glob(os.path.join(OUTPUT_DIR, f"eval_{day}_*"))):
+        p = os.path.join(d, "snapshots.jsonl")
+        if os.path.isdir(d) and os.path.exists(p) and os.path.getsize(p) > 0:
+            out.append(d)
+    return out
+
+
+def _game_of(d):
+    m = re.search(r"_g(\d{2})$", os.path.basename(d))
+    return int(m.group(1)) if m else None
+
+
+def decide_game(day):
+    """
+    試合番号を決める。戻り値: (試合番号, 連番をいくつから続けるか)
+    自動: その日に記録を保存した起動の数 + 1。番号付きのフォルダを消した・移したときに重ならないよう、
+          使われている番号の一番大きいもの + 1 のほうが大きければそちらにする。
+    --game で指定したとき: その番号。同じ番号で前に保存した写真があれば、連番をその続きからにする
+          （試合の途中で起動し直したときに、前の写真と名前が重ならないように）。
+    """
+    saved = _saved_eval_dirs(day)
+    if GAME_ARG is None:
+        used = [g for g in map(_game_of, saved) if g is not None]
+        return max([len(saved)] + used) + 1, 0
+    last = 0
+    for d in saved:
+        if _game_of(d) != GAME_ARG:
+            continue
+        for p in glob.glob(os.path.join(d, "frames", f"{day}_g{GAME_ARG:02d}_*.png")):
+            m = re.match(rf"{day}_g{GAME_ARG:02d}_(\d{{4}})_f", os.path.basename(p))
+            if m:
+                last = max(last, int(m.group(1)))
+    return GAME_ARG, last
+
+
+GAME_NO, EVAL_COUNT_START = decide_game(stamp[:8])
+GAME_TAG = f"{stamp[:8]}_g{GAME_NO:02d}"   # 写真の名前の頭に付ける「日付_g試合番号」（例: 20261215_g03）
+EVAL_DIR = os.path.join(OUTPUT_DIR, f"eval_{stamp}_g{GAME_NO:02d}")   # 評価実験用の記録のフォルダ（SAVE_EVAL）
+# 元の映像の保存（カメラのときだけ）。読み込みのスレッドで、届いたフレームをすべてそのまま書き出す。
+# 評価用の記録を取るときは、その実行の記録とまとめておけるよう、評価用のフォルダの中に保存する
+RAW_VIDEO_DIR = EVAL_DIR if SAVE_EVAL else OUTPUT_DIR
+RAW_VIDEO_PATH = os.path.join(RAW_VIDEO_DIR, f"live_{stamp}_raw.mp4") if SAVE_VIDEO and is_camera else None
 if RAW_VIDEO_PATH:
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    os.makedirs(RAW_VIDEO_DIR, exist_ok=True)
 reader = LatestFrameReader(cap, is_camera, record_path=RAW_VIDEO_PATH, record_fps=SOURCE_FPS, crf=VIDEO_CRF)
 
 # 最初の1枚で、実際の解像度を確かめる（カメラは指定どおりの解像度にならないことがある）
@@ -436,26 +504,70 @@ def digit_patch(img, track):
     return crop_patch_like_training(img, (cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2), CLS_PAD, CLS_SIZE)
 
 
+def enhance_center(p):
+    """中央の部分の明るさの範囲を基準に、明暗の差を広げる（色はそのまま、LAB の L だけ。picture 版と同じ）"""
+    lab = cv2.cvtColor(p, cv2.COLOR_BGR2LAB)
+    L = lab[:, :, 0]
+    n = L.shape[0]
+    a, b = int(n * (1 - CENTER_FRAC) / 2), int(n * (1 + CENTER_FRAC) / 2)
+    lo, hi = np.percentile(L[a:b, a:b], STRETCH_PERCENTILE)
+    if hi - lo > 10:   # もともと真っ平らな画像は広げない（ノイズが強調されるだけなので）
+        L = np.clip((L.astype(np.float32) - lo) * 255 / (hi - lo), 0, 255).astype(np.uint8)
+    lab[:, :, 0] = L
+    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+
+
+def scale_saturation(p, k):
+    """彩度（HSV の S）を k 倍にする。k < 1 で色が薄くなる"""
+    hsv = cv2.cvtColor(p, cv2.COLOR_BGR2HSV).astype(np.float32)
+    hsv[..., 1] = np.clip(hsv[..., 1] * k, 0, 255)
+    return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+
+
+def auto_params(img):
+    """映像全体の彩度から auto の強さを決める。戻り値: (彩度, center の強さ 0〜1, 彩度下げの倍率)
+    彩度は 8 画素おきに間引いた映像で測る（平均なので値はほぼ同じで、映像全体で測るより十数 ms 速い）"""
+    sat = float(cv2.cvtColor(np.ascontiguousarray(img[::8, ::8]), cv2.COLOR_BGR2HSV)[..., 1].mean())
+    w = float(np.clip((sat - AUTO_SAT_LO) / (AUTO_SAT_HI - AUTO_SAT_LO), 0, 1))
+    k = min(1.0, AUTO_SAT_TARGET / max(sat, 1e-6))
+    return sat, w, k
+
+
+def enhance_views(p, auto):
+    """分類器に読ませる画像のリスト（2枚なら確率を平均する）"""
+    if auto is None or auto[1] <= 0:
+        return [p]   # 前処理なし・曇り
+    _, w, k = auto
+    c = cv2.addWeighted(p, 1 - w, enhance_center(p), w, 0)   # 強さ w の分だけ center をかける
+    return [c, scale_saturation(c, k)]                       # center / center→彩度下げ
+
+
 def read_digits(img, tracks):
     """
     複数の枠の数字を、まとめて1回の分類で読む（1本ずつ分類するより速い。結果は1本ずつと同じ）。
+    DIGIT_ENHANCE = "auto" なら、晴れのときは1本につき2枚読んで確率を平均する。
     戻り値: tracks と同じ順の [(番号, 確信度, {番号: 確率}) または None, ...]
     """
     results = [None] * len(tracks)
-    patches, idx = [], []
+    auto = auto_params(img) if DIGIT_ENHANCE == "auto" else None
+    patches, owner = [], []   # owner: 各画像がどの枠のものか
     for k, t in enumerate(tracks):
         if height_prior.is_hidden(t):   # 真後ろに隠れている枠は数字が見えない（読むと手前の数字を読んでしまう）
             continue
         p = digit_patch(img, t)
         if p is not None:
-            patches.append(cv2.cvtColor(p, cv2.COLOR_BGR2RGB))
-            idx.append(k)
+            for v in enhance_views(p, auto):
+                patches.append(cv2.cvtColor(v, cv2.COLOR_BGR2RGB))
+                owner.append(k)
     if not patches:
         return results
     x = torch.from_numpy(np.stack(patches)).permute(0, 3, 1, 2).float().div(255.0).to(device)
     x = (x - NORM_MEAN) / NORM_STD
     with torch.no_grad():
-        probs = torch.softmax(classifier(x), 1).cpu().numpy()
+        all_probs = torch.softmax(classifier(x), 1).cpu().numpy()
+    owner = np.array(owner)
+    idx = list(dict.fromkeys(owner.tolist()))   # 枠の順（重複なし）
+    probs = [all_probs[owner == k].mean(0) for k in idx]
     for k, prob in zip(idx, probs):
         c = int(prob.argmax())
         results[k] = (idx_to_number[c], float(prob[c]), {idx_to_number[i]: float(prob[i]) for i in range(len(prob))})
@@ -497,8 +609,8 @@ def match_boxes(dets, ref):
         # 「隠れている」印が食い違う組は、幅の半分だけ遠いとみなす。
         # 2本がまとまった枠を分けると、奥の枠の上端はまとまった枠の上端と同じなので、
         # まとまった枠で覚えた手前のスキットルの番号が奥の枠に付いてしまうのを防ぐ
-        hd = d[:, 5] == height_prior.HIDDEN_CLS
-        hr = r[:, 5] == height_prior.HIDDEN_CLS
+        hd = np.isin(d[:, 5], height_prior.HIDDEN_MARKS)
+        hr = np.isin(r[:, 5], height_prior.HIDDEN_MARKS)
         dist = dist + (hd[:, None] != hr[None, :]) * 0.5 * (r[None, :, 2] - r[None, :, 0])
     rows, cols = linear_sum_assignment(dist)
     return [(i, j) for i, j in zip(rows, cols) if dist[i, j] <= max_dist[j]]
@@ -546,6 +658,57 @@ def split_upright_flat(dets):
     return d[ratio >= STATIC_MODE_MIN_ASPECT_RATIO], d[ratio < STATIC_MODE_MIN_ASPECT_RATIO]
 
 
+# ==========================================
+# 6. 状態（検出のスレッドだけが書き換える。表示のスレッドは overlay_* と last_field_canvas を読むだけ）
+# ==========================================
+run_start = time.perf_counter()
+
+mode = "static"
+formation_fill_enabled = True
+ref_boxes = []
+to_throw_run = 0
+to_static_run = 0
+hold_left = 0            # [s] の後、自動で投擲モードに戻さない残りの回数（MANUAL_HOLD_CHECKS）
+still_ref_boxes = None
+history = deque(maxlen=ROLLBACK_CHECKS + 1)
+# 評価用の記録の候補（SAVE_EVAL）。history と同じ並びで、静止中の処理ごとに (フレーム, 記録) か None（番号が決まる前）を積む。
+# 投擲モードに切り替わる直前に、マップを戻した時点のものを1つだけ保存する（1つの盤面で1枚）
+eval_hist = deque(maxlen=ROLLBACK_CHECKS + 1)
+digit_read_left = 0
+digit_slots = None
+digit_windows = {}
+slot_confs = {}
+checks_since_decided = 0
+late_cands = []             # 番号が決まった後に現れた番号なしの枠の候補 [{"box", "probs", "miss", "i", "seen"}, ...]
+hidden_refs = set()         # 真後ろに隠れている枠として消去法で番号を付けた ref_boxes の添字。この静止モードの間は読み直さない
+                            #   （検出器が2本を別々に出したフレームでも、そこで読むと手前のスキットルの数字を読んでしまうため）
+carried_numbers = {}        # {digit_slots の添字: 番号}。動いていないので前回（アプリ側の最新の盤面）の番号をそのまま引き継いだもの
+carried_refs = set()        # carried_numbers から ref_boxes に引き継いだ添字。読み直し・重複チェックの対象から外す
+ref_system_decided = {}     # {ref_boxes の添字: (番号, 平均確率)}。引き継ぎで上書きする前の、システム自身の数字認識の結果
+                            #   （評価実験用の記録はこちらを使う。アプリ側で直した番号ではなく、カメラが実際に読んだ番号を残すため）
+split_logged = False        # この静止モードで、2本がまとまった枠を分けたことをもうログに出したか
+map_items = None
+map_dirty = False
+map_builds = 0              # 今の静止モードで真上マップを作った回数（評価用の記録で、最初の1回かどうかを見分ける）
+
+# 表示のスレッドに渡すもの（毎回新しいオブジェクトに置き換えるので、読む側はロックなしで使える）
+overlay_items = []          # [(x1, y1, x2, y2, 色, 文字), ...]
+overlay_labels = []         # [(文字, 色), ...]
+# 最新の真上マップ。ゲーム開始時は配置が決まっているので、公式の初期配置の固定のマップを表示する（12本見えていなくても）。
+# 初期配置の静止モードの間と、続く投擲モードの間はこのまま。次に静止モードに入って番号が決まったら置き換わる
+last_field_canvas = fm.formation_map()
+last_counts = (0, 0)        # ログ用: (立っている本数, 横長の本数)
+
+# 処理時間の計測
+proc_times = deque(maxlen=30)
+all_proc_times = []
+proc_count = 0
+
+
+def now_str():
+    return f"[{time.perf_counter() - run_start:7.1f}秒]"
+
+
 def notify_layout_detected(n_skittles):
     """盤面の送信が成功した直後に、スマホへntfy経由でプッシュ通知し、同時にPC
     自体のスピーカーからも検知音を鳴らす（投げる位置がPCから数十m離れていて
@@ -557,7 +720,7 @@ def notify_layout_detected(n_skittles):
             req = urllib.request.Request(
                 f"https://ntfy.sh/{NTFY_TOPIC}",
                 data=f"📷 配置を検知しました（{n_skittles}本）".encode("utf-8"),
-                method="POST"
+                method="POST",
             )
             urllib.request.urlopen(req, timeout=5)
         except Exception as e:
@@ -587,16 +750,15 @@ def push_layout_to_app(map_items, H):
     スクリプトが終了するとアプリ側に未完成の盤面（一部のスキットルが「配置されて
     いない」ことになった状態）がそのまま残ってしまうため"""
     if APP_DB_URL is None or H is None:
-        return
+        return None
     if len(map_items) < N_SKITTLES:
         print(f"⏳ {now_str()} 番号が{len(map_items)}/{N_SKITTLES}本しかそろっていないため、アプリへの送信を見送りました")
-        return
+        return None
     coords_list = []
     for label, b in map_items:
         xm, ym = field_point(b)
         x = xm - fm.FIELD_WIDTH_M / 2.0
         y = ym
-        # アプリ側（手動配置ツール）が0.1m刻みなので、こちらも揃えておく
         coords_list.append({"n": int(label), "x": round(x / 0.1) * 0.1, "y": round(y / 0.1) * 0.1})
     try:
         conn = psycopg2.connect(APP_DB_URL)
@@ -605,8 +767,7 @@ def push_layout_to_app(map_items, H):
         cur.execute("SELECT share_partner FROM players WHERE name = %s", (APP_PLAYER_NAME,))
         row = cur.fetchone()
         partner = row[0] if row and row[0] else None
-        identity = ("pair:" + "_".join(sorted([APP_PLAYER_NAME, partner]))
-                    if partner else "solo:" + APP_PLAYER_NAME)
+        identity = ("pair:" + "_".join(sorted([APP_PLAYER_NAME, partner]))) if partner else ("solo:" + APP_PLAYER_NAME)
         cur.execute(
             """INSERT INTO skittle_layouts (identity, coords, updated_at)
                VALUES (%s, %s, now())
@@ -619,13 +780,6 @@ def push_layout_to_app(map_items, H):
         notify_layout_detected(len(coords_list))
     except Exception as e:
         print(f"⚠️ アプリへの送信に失敗しました: {e}")
-
-
-APP_MATCH_TOLERANCE_M = 0.1  # アプリ側の盤面とこの距離以内なら同じスキットルとみなす
-                             # （ガシャ等でスキットルが密集していると、広すぎると違う
-                             # スキットル同士を取り違えるリスクがあるため狭めにしている。
-                             # 狭すぎて対応が取れなくてもカメラ自身の記憶を使う従来の
-                             # 動きに留まるだけなので、広すぎるより安全な側に倒している）
 
 
 def fetch_app_layout():
@@ -644,74 +798,23 @@ def fetch_app_layout():
         cur.execute("SELECT share_partner FROM players WHERE name = %s", (APP_PLAYER_NAME,))
         row = cur.fetchone()
         partner = row[0] if row and row[0] else None
-        identity = ("pair:" + "_".join(sorted([APP_PLAYER_NAME, partner]))
-                    if partner else "solo:" + APP_PLAYER_NAME)
+        identity = ("pair:" + "_".join(sorted([APP_PLAYER_NAME, partner]))) if partner else ("solo:" + APP_PLAYER_NAME)
         cur.execute("SELECT coords FROM skittle_layouts WHERE identity = %s", (identity,))
         row = cur.fetchone()
         cur.close()
         conn.close()
-        return json.loads(row[0]) if row else None
+        if row:
+            return json.loads(row[0])
+        return None
     except Exception as e:
         print(f"⚠️ アプリの盤面の読み込みに失敗しました: {e}")
-        return None
-
-
-# ==========================================
-# 6. 状態（検出のスレッドだけが書き換える。表示のスレッドは overlay_* と last_field_canvas を読むだけ）
-# ==========================================
-run_start = time.perf_counter()
-
-mode = "static"
-formation_fill_enabled = True
-ref_boxes = []
-to_throw_run = 0
-to_static_run = 0
-still_ref_boxes = None
-history = deque(maxlen=ROLLBACK_CHECKS + 1)
-# 評価用の記録の候補（SAVE_EVAL）。history と同じ並びで、静止中の処理ごとに (フレーム, 記録) か None（番号が決まる前）を積む。
-# 投擲モードに切り替わる直前に、マップを戻した時点のものを1つだけ保存する（1つの盤面で1枚）
-eval_hist = deque(maxlen=ROLLBACK_CHECKS + 1)
-digit_read_left = 0
-digit_slots = None
-digit_windows = {}
-slot_confs = {}
-checks_since_decided = 0
-late_cands = []             # 番号が決まった後に現れた番号なしの枠の候補 [{"box", "probs", "miss", "i", "seen"}, ...]
-hidden_refs = set()         # 真後ろに隠れている枠として消去法で番号を付けた ref_boxes の添字。この静止モードの間は読み直さない
-                            #   （検出器が2本を別々に出したフレームでも、そこで読むと手前のスキットルの数字を読んでしまうため）
-carried_numbers = {}        # {digit_slots の添字: 番号}。投げる前から位置がほぼ変わっていない（＝倒れていない）
-                            #   ピンは前回確定した番号をそのまま引き継ぎ、数字認識し直さない。分類器が特定の個体を
-                            #   毎回同じように誤分類する場合、投擲ごとに読み直すと同じ間違いが再発してしまうため
-carried_refs = set()        # 上の引き継ぎでref_boxesに入った番号の添字。hidden_refsと同じく、この静止モードの
-                            #   間（投げていなくても一定間隔で起きる読み直しも含めて）は読み直さない
-split_logged = False        # この静止モードで、2本がまとまった枠を分けたことをもうログに出したか
-map_items = None
-map_dirty = False
-map_builds = 0              # 今の静止モードで真上マップを作った回数（評価用の記録で、最初の1回かどうかを見分ける）
-
-# 表示のスレッドに渡すもの（毎回新しいオブジェクトに置き換えるので、読む側はロックなしで使える）
-overlay_items = []          # [(x1, y1, x2, y2, 色, 文字), ...]
-overlay_labels = []         # [(文字, 色), ...]
-# 最新の真上マップ。ゲーム開始時は配置が決まっているので、公式の初期配置の固定のマップを表示する（12本見えていなくても）。
-# 初期配置の静止モードの間と、続く投擲モードの間はこのまま。次に静止モードに入って番号が決まったら置き換わる
-last_field_canvas = fm.formation_map()
-last_counts = (0, 0)        # ログ用: (立っている本数, 横長の本数)
-
-# 処理時間の計測
-proc_times = deque(maxlen=30)
-all_proc_times = []
-proc_count = 0
-
-
-def now_str():
-    return f"[{time.perf_counter() - run_start:7.1f}秒]"
 
 
 # ==========================================
 # 6.5 評価実験用の記録（SAVE_EVAL）
 # ==========================================
-EVAL_DIR = os.path.join(OUTPUT_DIR, f"eval_{stamp}")
-eval_snap_count = 0
+eval_snap_count = EVAL_COUNT_START   # 普通は 0。--game で前と同じ試合番号にしたときは、前の写真の連番の続きから
+# EVAL_DIR・GAME_TAG は元の映像の保存先にも使うので、上（映像を開くところ）で決めている
 
 
 def _file_info(path):
@@ -728,10 +831,13 @@ def write_run_info():
     # 正解（Roboflow から書き出した YOLO 形式）を置くフォルダ。中身は手で入れる（evaluate_snapshots.py が既定でここを読む）
     os.makedirs(os.path.join(EVAL_DIR, "gt"), exist_ok=True)
     settings = {k: v for k, v in globals().items()
-                if k.isupper() and isinstance(v, (int, float, str, bool, tuple, type(None)))}
+                if k.isupper() and isinstance(v, (int, float, str, bool, tuple, type(None)))
+                and k not in ("APP_DB_URL", "NTFY_TOPIC")}   # DBの接続文字列（パスワード込み）とntfyのトピック名は保存しない
     info = {
         "started": time.strftime("%Y-%m-%d %H:%M:%S"),
         "script": os.path.basename(__file__),
+        # 試合番号（写真の名前の頭の「日付_g試合番号」）。"auto" は自動で数えたもの、"arg" は --game で指定したもの
+        "game": GAME_NO, "game_tag": GAME_TAG, "game_from": "auto" if GAME_ARG is None else "arg",
         "source": SOURCE, "is_camera": is_camera,
         "resolution": [SOURCE_WIDTH, SOURCE_HEIGHT], "source_fps": SOURCE_FPS,
         "det_rect": det_rect, "det_crop": det_crop, "det_imgsz": det_imgsz,
@@ -749,6 +855,9 @@ def write_run_info():
     if H is not None:
         np.save(os.path.join(EVAL_DIR, "homography.npy"), H)
     print(f"🧪 評価用の記録: {EVAL_DIR}")
+    print(f"🧪 試合番号: {GAME_NO}（{'自動で数えた' if GAME_ARG is None else '--game で指定'}）"
+          f" → 写真の名前は {GAME_TAG}_{eval_snap_count + 1:04d}_f......png から"
+          + ("。試合の途中で起動し直したときは --game で前と同じ番号を指定してください" if GAME_ARG is None else ""))
 
 
 def _field_xy(box):
@@ -766,25 +875,34 @@ def _box_dict(b, number=None, prob=None):
             "field_m": _field_xy(b)}
 
 
-def make_eval_record(frame, frame_count, boxes, labels, flat):
+def make_eval_record(frame, frame_count, boxes, labels_for_eval, flat):
     """
     今の処理の、システムの結果を記録の形にする（まだ保存はしない。保存は save_eval_record）。
       detections : このフレームで検出した立っている枠すべて（番号なしの枠＝誤検出の候補も含む）と、付けた番号
       flat       : 横長の枠（静止モードでは普通は無い）
       map        : 真上マップに描いた番号と位置（番号が決まった時点の枠から求めたもの）
+    番号は ref_system_decided（システム自身が読み取った番号。アプリから引き継いだ番号で上書きする前のもの）から取る。
+    盤面・アプリへの送信はアプリ側の修正を優先するが、評価実験で測りたいのはカメラ自身の読み取り精度のため、こちらは分けている
     """
     # 番号ごとの平均確率（数字で番号を決めたときだけ。公式配置の並びで付けたときは None）
     prob_of = {}
     if not formation_fill_enabled:
-        for j, (num, _) in enumerate(ref_boxes):
-            w = digit_windows.get(j)
-            if w:
-                prob_of[num] = float(np.mean([p.get(num, 0.0) for p in w]))
+        for num, p in ref_system_decided.values():
+            if p is not None:   # 消去法で決めた番号（hidden_refs）はNone（確率そのものが無い）
+                prob_of[num] = float(p)
+    # 晴れ対策の前処理（auto）の判定。このフレームの彩度と、そこから決まる強さ（数字を読むときと同じ計算）
+    auto = None
+    if DIGIT_ENHANCE == "auto":
+        sat, w_c, k = auto_params(frame)
+        auto = {"sat": round(sat, 2), "w": round(w_c, 4), "k": round(k, 4)}
     return {
         "frame": int(frame_count),
         "time_sec": round(time.perf_counter() - run_start, 3),
         "numbering": "formation" if formation_fill_enabled else "digits",
         "image_size": [int(frame.shape[1]), int(frame.shape[0])],
+        # 彩度 sat（50 以下は曇り、90 以上は晴れ）、center の強さ w（0 なら前処理なし）、彩度を下げる倍率 k
+        # DIGIT_ENHANCE が "auto" でないときは None
+        "auto": auto,
         # 位置（field_m）を求めた方法。"top_prior" なら枠の上端の y と高さの予想（height_prior の a, b, c）から足元の y を求めて H で、
         # "top" なら枠の上端の中央を H_top で、"foot" なら足元を H で実寸に直したもの
         "map_point": ("top_prior" if (map_prior is not None and map_prior.ready)
@@ -793,9 +911,9 @@ def make_eval_record(frame, frame_count, boxes, labels, flat):
                          else [float(v) for v in map_prior.coef]),
         "top_height": round(top_h, 5) if H_top is not None else None,
         "H_top": None if H_top is None else H_top.tolist(),
-        "detections": [_box_dict(b, n, prob_of.get(n)) for b, n in zip(boxes, labels)],
+        "detections": [_box_dict(b, n, prob_of.get(n)) for b, n in zip(boxes, labels_for_eval)],
         "flat": [_box_dict(b) for b in flat],
-        "map": [_box_dict(b, n, prob_of.get(n)) for n, b in (map_items or [])],
+        "map": [_box_dict(b, *ref_system_decided.get(k, (None, None))) for k, (_, b) in enumerate(map_items or [])],
     }
 
 
@@ -803,11 +921,12 @@ def save_eval_record(frame, rec, event):
     """make_eval_record で作った記録と、そのときのフレームを保存する"""
     global eval_snap_count
     eval_snap_count += 1
-    name = f"{eval_snap_count:04d}_f{rec['frame']:06d}"
+    sid = f"{eval_snap_count:04d}_f{rec['frame']:06d}"   # 記録の id（evaluate_snapshots.py が正解と対応づけるのに使う）
+    name = f"{GAME_TAG}_{sid}"   # 写真の名前。頭に「日付_g試合番号」を付ける（Roboflow で別の日・別の試合と見分けられるように）
     ok, buf = cv2.imencode(".png", frame)
     if ok:
         buf.tofile(os.path.join(EVAL_DIR, "frames", name + ".png"))   # 日本語のパスでも保存できるように
-    rec = {"id": name, "image": f"frames/{name}.png", "event": event, **rec}
+    rec = {"id": sid, "game_tag": GAME_TAG, "image": f"frames/{name}.png", "event": event, **rec}
     with open(os.path.join(EVAL_DIR, "snapshots.jsonl"), "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     print(f"🧪 {now_str()} 評価用に保存しました: {name}（{event}、検出 {len(rec['detections'])} 本・番号付き "
@@ -817,12 +936,21 @@ def save_eval_record(frame, rec, event):
 def flush_eval(event, at_rollback):
     """
     今の静止モード（盤面）の記録を1つだけ保存する。番号が決まる前に終わった静止モードは保存しない。
-    at_rollback: True なら、マップを戻した時点（history[0] と同じ時点）に一番近い、番号が決まった後の記録。
+    at_rollback: True なら、番号が決まった後の記録のうち一番古いもの（マップを戻す時点と同じ）。
                  False なら最新の記録（手動の切り替え・終了のとき）。
+                 ただし、マップを作ってから ROLLBACK_SEC 以内に自動で切り替わったときは保存しない
+                 （立て直した直後に腕やモルックを検出して切り替わった場合など。盤面を十分に見られていないため）。
     """
     if not SAVE_EVAL:
         return
     cands = [e for e in eval_hist if e is not None]
+    if at_rollback and cands:
+        # 控えの一番古いもの（ROLLBACK_SEC 前）が、すでにマップを作った後かどうか
+        settled = len(history) == history.maxlen and history[0][2]
+        if not settled:
+            print(f"📝 {now_str()} マップを作ってから {ROLLBACK_SEC:.1f} 秒以内に投擲モードに切り替わったので、"
+                  "この盤面は評価用に保存しません")
+            cands = []
     if cands:
         frame, rec = cands[0] if at_rollback else cands[-1]
         save_eval_record(frame, rec, event)
@@ -833,9 +961,9 @@ if SAVE_EVAL:
     write_run_info()
 
 
-def enter_static(reason):
+def enter_static(reason, manual=False):
     global mode, digit_read_left, digit_slots, digit_windows, checks_since_decided, to_throw_run, slot_confs
-    global map_items, map_dirty, late_cands, map_builds, split_logged
+    global map_items, map_dirty, late_cands, map_builds, split_logged, hold_left
     if mode == "static":
         flush_eval("manual_static", at_rollback=False)   # 静止中に [s] で静止モードをやり直すときは、今の盤面を保存してから
     eval_hist.clear()
@@ -844,8 +972,12 @@ def enter_static(reason):
     hidden_refs.clear()
     carried_numbers.clear()
     carried_refs.clear()
+    ref_system_decided.clear()
     map_builds = 0
     to_throw_run = 0
+    hold_left = MANUAL_HOLD_CHECKS if manual else 0
+    if hold_left:
+        print(f"⏸️ {now_str()} 手動で静止モードにしたので、{MANUAL_STATIC_HOLD_SEC:.0f} 秒間は自動で投擲モードに戻しません")
     history.clear()
     digit_slots, digit_windows, checks_since_decided = None, {}, 0
     late_cands = []
@@ -867,16 +999,22 @@ def enter_throwing(reason, rollback):
     if mode == "static":
         # この盤面の評価用の記録を1つだけ保存する。自動のときは、モルックが当たる前（マップを戻した時点）のもの
         flush_eval("before_throw" if rollback else "manual_throw", at_rollback=rollback)
+    back_sec = None
     if rollback and history:
-        ref_boxes, canvas = history[0]
+        # この静止モードで番号が決まった（マップを作った）後の控えのうち、一番古いものに戻す。
+        # 立て直してマップが出た直後（ROLLBACK_SEC 以内）に腕などで切り替わっても、
+        # マップを作る前の古い盤面には戻さない（表示したマップが前の状態に戻って見えるのを防ぐ）
+        k = next((i for i, h in enumerate(history) if h[2]), 0)
+        ref_boxes, canvas, _ = history[k]
         if canvas is not None:
             last_field_canvas = canvas
+        back_sec = (len(history) - 1 - k) * PROCESS_INTERVAL_SEC
     mode = "throwing"
     formation_fill_enabled = False
     digit_read_left = 0
     to_static_run, still_ref_boxes = 0, None
     print(f"🔴 {now_str()} [投擲モード]（{reason}）真上マップを止めます"
-          + (f"（{(len(history) - 1) * PROCESS_INTERVAL_SEC:.1f} 秒前の状態に戻しました）" if rollback and history else ""))
+          + (f"（{back_sec:.1f} 秒前の状態に戻しました）" if back_sec is not None else ""))
 
 
 def count_ok(n_upright):
@@ -974,6 +1112,11 @@ def assign_late_numbers(img, boxes, pairs):
     # 十分読めた候補に、空いている番号を付ける
     ready = [c for c in late_cands if c["i"] is not None and len(c["probs"]) >= LATE_READ_CHECKS
              and not height_prior.is_hidden(c["box"])]
+    # 真後ろに隠れている枠（数字が見えない）は、LATE_READ_CHECKS 回続けて見つかり、
+    # 空いている番号がちょうど1つ・隠れている候補もちょうど1つのときだけ、消去法でその番号を付ける
+    hidden = [c for c in late_cands if c["i"] is not None and height_prior.is_hidden(c["box"])
+              and c["seen"] >= LATE_READ_CHECKS]
+
     choices = []
     if ready:
         avg = np.array([[np.mean([p.get(n, 0.0) for p in c["probs"]]) for n in free_nums] for c in ready])
@@ -985,10 +1128,6 @@ def assign_late_numbers(img, boxes, pairs):
             # 数が合わない（誤検出が混じっているかもしれない）ときは、確率が LATE_MIN_PROB 以上のものだけ付ける
             choices = [(ready[r], free_nums[c], float(avg[r, c])) for r, c in zip(rows, cols)
                        if avg[r, c] >= LATE_MIN_PROB]
-    # 真後ろに隠れている枠（数字が見えない）は、LATE_READ_CHECKS 回続けて見つかり、
-    # 空いている番号がちょうど1つ・隠れている候補もちょうど1つのときだけ、消去法でその番号を付ける
-    hidden = [c for c in late_cands if c["i"] is not None and height_prior.is_hidden(c["box"])
-              and c["seen"] >= LATE_READ_CHECKS]
     left = [n for n in free_nums if n not in {num for _, num, _ in choices}]
     if len(hidden) == 1 and len(left) == 1:
         choices.append((hidden[0], left[0], float("nan")))
@@ -996,6 +1135,10 @@ def assign_late_numbers(img, boxes, pairs):
     for cand, num, p in choices:
         j = len(ref_boxes)
         ref_boxes.append((num, cand["box"].copy()))
+        # 評価実験用の記録も盤面と同じ番号を使う（ここでの割り当てはcarried_numbersが
+        # 既に使った番号を除いた上でのシステム自身の判断であり、盤面の結論そのものなので、
+        # 評価データも同じ値にする。「引き継ぎ」自体はここでは発生しない）
+        ref_system_decided[j] = (num, None if np.isnan(p) else p)
         if np.isnan(p):     # 隠れている枠: 読み直しの確率の平均に入れず、以後も読まない
             hidden_refs.add(j)
         else:
@@ -1012,9 +1155,11 @@ def assign_late_numbers(img, boxes, pairs):
     return added
 
 
-def decide_from_windows(exclude_numbers=None):
+def decide_from_windows(exclude_numbers=None, windows=None):
+    if windows is None:
+        windows = digit_windows
     prob_sum, prob_count = {}, {}
-    for j, window in digit_windows.items():
+    for j, window in windows.items():
         acc = prob_sum.setdefault(j, {})
         for probs in window:
             for n, p in probs.items():
@@ -1028,7 +1173,8 @@ def process(frame, frame_count=0):
     frame_count: 起動してから何枚目に届いたフレームか（評価用の記録に使う）"""
     global mode, ref_boxes, to_throw_run, to_static_run, still_ref_boxes, digit_read_left, digit_slots
     global digit_windows, checks_since_decided, map_items, map_dirty, last_field_canvas
-    global overlay_items, overlay_labels, last_counts, map_builds, split_logged
+    global overlay_items, overlay_labels, last_counts, map_builds, split_logged, hold_left
+    global ref_system_decided
 
     items = []
     flat = np.zeros((0, 6))
@@ -1040,7 +1186,8 @@ def process(frame, frame_count=0):
         upright_raw = upright   # 分ける前（高さの予想の材料にする）
         if mode == "static" and SPLIT_MERGED and h_prior is not None:
             # 本数が足りないとき、予想より縦に長い枠（真後ろにもう1本隠れている）を2つに分ける
-            upright, split_info = h_prior.split_merged(upright, N_SKITTLES)
+            # （横長の枠があるフレームは投擲が始まっているので分けない）
+            upright, split_info = h_prior.split_merged(upright, N_SKITTLES, n_flat=len(flat))
             if split_info and not split_logged:   # ログは静止モード1回につき最初の1回だけ
                 print(f"✂️ {now_str()} 2本がまとまった枠を分けました: "
                       + ", ".join(f"({pos_text(b)}, 予想より +{e:.1f}px)" for b, e in split_info))
@@ -1050,7 +1197,14 @@ def process(frame, frame_count=0):
         if mode == "static":
             lost_nums = tracking_lost(upright)
             trigger = len(flat) > 0 or not count_ok(len(upright)) or bool(lost_nums)
-            to_throw_run = to_throw_run + 1 if trigger else 0
+            if hold_left > 0:
+                # [s] の後の待ち時間の間は、切り替えの条件を数えない（待ち時間が終わってから改めて数える）
+                hold_left -= 1
+                to_throw_run = 0
+                if hold_left == 0:
+                    print(f"▶️ {now_str()} 手動の静止モードの待ち時間が終わりました。ここから自動の切り替えに戻します")
+            else:
+                to_throw_run = to_throw_run + 1 if trigger else 0
             if to_throw_run >= TO_THROW_CHECKS:
                 enter_throwing(f"自動: 立っている枠 {len(upright)} 本・横長の枠 {len(flat)} 個"
                                + (f"・追跡が途切れた {', '.join(f'{n}番' for n in lost_nums)}" if lost_nums else ""),
@@ -1073,6 +1227,7 @@ def process(frame, frame_count=0):
         boxes = upright if mode == "static" else np.vstack([upright, flat])
 
         labels = [None] * len(boxes)
+        labels_for_eval = [None] * len(boxes)   # 評価実験用。引き継いだ番号ではなく、システム自身が読んだ番号（無ければ None）
         if mode == "static":
             if formation_fill_enabled:
                 if len(boxes) == N_SKITTLES:
@@ -1085,50 +1240,29 @@ def process(frame, frame_count=0):
             elif digit_read_left > 0:
                 if digit_slots is None:
                     digit_slots = boxes.copy()
-                    # 投げる前から位置がほぼ変わっていない（＝倒れていない）ピンは、
-                    # 前回確定した番号をそのまま引き継ぎ、数字認識し直さない。
-                    # まずアプリのDBに保存されている最新の盤面を優先する――アプリの
-                    # 全画面編集で番号の間違いが直されているかもしれないが、カメラが
-                    # 内部で覚えているref_boxesはそれを知らず、間違ったままの番号で
-                    # 引き継いでしまうため。DBが読めなければ（未設定・接続失敗など）
-                    # ref_boxesで従来通り引き継ぐ
                     carried_numbers.clear()
                     app_layout = fetch_app_layout() if H is not None else None
                     if app_layout:
-                        # 検出ずみの枠ごとに個別に最近傍を探すと、密集した枠が
-                        # 同じDB記録に重複して対応付いてしまうことがあるため、
-                        # match_boxes()と同じくハンガリアン法で全体最適に1対1対応させる
                         pts = np.array([field_point(b) for b in digit_slots])
                         pts[:, 0] -= fm.FIELD_WIDTH_M / 2.0
-                        app_pts = np.array([[it["x"], it["y"]] for it in app_layout])
-                        dist = np.hypot(pts[:, None, 0] - app_pts[None, :, 0],
-                                         pts[:, None, 1] - app_pts[None, :, 1])
+                        app_pts = np.array([(c["x"], c["y"]) for c in app_layout])
+                        dist = np.hypot(pts[:, None, 0] - app_pts[None, :, 0], pts[:, None, 1] - app_pts[None, :, 1])
                         rows, cols = linear_sum_assignment(dist)
                         for i, c in zip(rows, cols):
                             if dist[i, c] <= APP_MATCH_TOLERANCE_M:
                                 carried_numbers[i] = int(app_layout[c]["n"])
-                    elif ref_boxes:
-                        ref_arr = np.array([b for _, b in ref_boxes])
-                        for i, j in match_boxes(digit_slots, ref_arr):
-                            carried_numbers[i] = ref_boxes[j][0]
-                    # 引き継ぎ元（アプリのDBの記録や前回の番号）自体が壊れていて、同じ番号が
-                    # 2本に対応してしまっていることがある（アプリ側の手動編集ミスや、過去の
-                    # 不具合で書き込まれた盤面など）。そのまま引き継ぐと「12番が2本」のように
-                    # 重複したまま固定されてしまうため、重複した番号は引き継ぎを取り消し、
-                    # 通常の数字認識で決め直す
-                    counts = Counter(carried_numbers.values())
-                    dup_nums = {n for n, c in counts.items() if c > 1}
-                    if dup_nums:
-                        for i in [i for i, n in carried_numbers.items() if n in dup_nums]:
-                            del carried_numbers[i]
-                        print(f"⚠️ {now_str()} 引き継ぎ元の番号が重複していたため取り消しました: "
-                              + ", ".join(f"{n}番" for n in sorted(dup_nums)))
+                        counts = Counter(carried_numbers.values())
+                        dup_nums = {num for num, cnt in counts.items() if cnt > 1}
+                        if dup_nums:
+                            for i in [i for i, num in carried_numbers.items() if num in dup_nums]:
+                                del carried_numbers[i]
+                            print(f"⚠️ {now_str()} 引き継ぎ元の番号が重複していたため取り消しました: "
+                                  + ", ".join(str(n) for n in sorted(dup_nums)))
                 slot_pairs = match_boxes(boxes, digit_slots)
                 to_read = []   # この処理で読む [(枠, スロットの添字), ...]（あとでまとめて1回で読む）
                 for i, j in slot_pairs:
                     digit_slots[j] = boxes[i]
-                    if j in carried_numbers:
-                        continue   # 引き継ぎ済みのピンは読み直さない
+                    # 引き継いだ枠も実際に読む（盤面には使わないが、評価実験用の記録にはシステム自身の読み取り結果を残すため）
                     to_read.append((boxes[i], j))
                     slot_confs.setdefault(j, []).append(float(boxes[i][4]))
                 # 読み始めのフレームで見逃していた枠（遠くて小さいスキットルなど）も、現れた時点から読む対象に加える
@@ -1143,17 +1277,32 @@ def process(frame, frame_count=0):
                 digit_read_left -= 1
                 if digit_read_left == 0:
                     # 読めた回数が少なすぎる枠（一瞬だけの誤検出など）は番号を決める対象から外す
-                    # （引き継ぎ済みの枠はそもそも読んでいないので、ここでは対象外にする）
-                    digit_windows = {j: w for j, w in digit_windows.items()
-                                      if j not in carried_numbers and len(w) >= SLOT_MIN_READS}
-                    # 引き継いだ番号は、新しく決める側の割り当て候補から外す（重複を防ぐ）
-                    decided = decide_from_windows(exclude_numbers=set(carried_numbers.values()))
+                    digit_windows = {j: w for j, w in digit_windows.items() if len(w) >= SLOT_MIN_READS}
+                    # 引き継ぎを一切考慮しない、システム単独での読み取り結果。引き継いだ枠
+                    # 自身が「もし引き継がず独立に読んだらどうだったか」を評価データに残す
+                    # ためだけに使う（非引き継ぎの枠の結論には使わない。使うと空き番号
+                    # プールの違いで盤面と評価データの結論がズレる可能性があるため）
+                    system_decided = decide_from_windows()
+                    board_windows = {j: w for j, w in digit_windows.items() if j not in carried_numbers}
+                    decided = decide_from_windows(exclude_numbers=set(carried_numbers.values()), windows=board_windows)
                     order = sorted(decided)
                     ref_boxes = [(decided[j][0], digit_slots[j].copy()) for j in order]
+                    # 評価実験用の記録も盤面と同じ番号を使う（視聴者に見せるマップが正しいことを
+                    # 証明するためのデータなので、盤面と評価データは基本的に同じであるべき）
+                    ref_system_decided = {k: decided[j] for k, j in enumerate(order)}
+                    decided_numbers = {decided[j][0] for j in order}   # 非引き継ぎ枠が既に使っている番号
                     carried_refs.clear()
                     for j, num in carried_numbers.items():
-                        carried_refs.add(len(ref_boxes))
+                        k = len(ref_boxes)
+                        carried_refs.add(k)
                         ref_boxes.append((num, digit_slots[j].copy()))
+                        # 引き継いだ枠だけは、盤面の番号（アプリ由来）ではなく、システムが
+                        # 独立に読んだ結果を評価データに残す（読めなかった時、または非引き継ぎ枠の
+                        # 番号と衝突する時はNone＝残さない。system_decided は carried_numbers を
+                        # 除外せずに計算しているので、decided とは別の番号プールになり、
+                        # 両者がたまたま同じ番号になる＝評価データで番号が重複することがあるため）
+                        if j in system_decided and system_decided[j][0] not in decided_numbers:
+                            ref_system_decided[k] = system_decided[j]
                     digit_windows = {k: digit_windows[j] for k, j in enumerate(order)}
                     checks_since_decided = 0
                     print(f"🔢 {now_str()} 数字認識（{DIGIT_READ_CHECKS} 回の平均）で番号を決めました:")
@@ -1164,7 +1313,7 @@ def process(frame, frame_count=0):
                               f"{pos_text(digit_slots[j])}, 検出確信度 平均 {np.mean(cs):.2f} / 最小 {min(cs):.2f})")
                     if carried_numbers:
                         print(f"↪️ {now_str()} 動いていないピンは前回の番号を引き継ぎました: "
-                              + ", ".join(f"{num}番" for num in sorted(carried_numbers.values())))
+                              + ", ".join(str(n) for n in sorted(carried_numbers.values())))
 
             if digit_read_left == 0 and ref_boxes:
                 pairs = match_boxes(boxes, np.array([b for _, b in ref_boxes]))
@@ -1179,13 +1328,8 @@ def process(frame, frame_count=0):
                     if checks_since_decided % REREAD_CHECKS == 0:
                         read_into_windows(frame, [(boxes[i], j) for i, j in pairs
                                                    if j not in hidden_refs and j not in carried_refs])
-                        # 引き継ぎ済みの枠（carried_refs）・隠れていて消去法で付けた枠
-                        # （hidden_refs）はどちらもdigit_windowsに入っておらずこの読み
-                        # 直しのハンガリアン法に参加しないため、exclude_numbersで除外
-                        # しないと、読み直し中の枠がそれらの番号を奪って重複してしまう
-                        # （これが「番号の重複」バグの別経路だった）
                         decided = decide_from_windows(
-                            exclude_numbers={ref_boxes[j][0] for j in carried_refs | hidden_refs})
+                            exclude_numbers={ref_boxes[j][0] for j in (carried_refs | hidden_refs)})
                         changed = [(j, ref_boxes[j][0], num) for j, (num, _) in decided.items()
                                    if num != ref_boxes[j][0]]
                         if changed:
@@ -1196,11 +1340,15 @@ def process(frame, frame_count=0):
                             map_dirty = True
                             print(f"🔁 {now_str()} 読み直しで番号が変わりました: "
                                   + ", ".join(f"{old}番→{new}番" for _, old, new in changed))
+                        # 引き継ぎではない枠はシステム自身の読み取り結果も最新のものに更新する（評価実験用の記録のため）
+                        for j, dp in decided.items():
+                            ref_system_decided[j] = dp
                 # 番号が決まった後に現れた番号なしの枠に、空いている番号を付ける（数字で番号を決めた静止モードのとき）
                 if not formation_fill_enabled and classifier is not None and map_items is not None:
                     pairs = pairs + assign_late_numbers(frame, boxes, pairs)
                 for i, j in pairs:
                     labels[i] = ref_boxes[j][0]
+                    labels_for_eval[i] = ref_system_decided[j][0] if j in ref_system_decided else None
 
         for b, num in zip(boxes, labels):
             x1, y1, x2, y2 = (int(v) for v in b[:4])
@@ -1208,8 +1356,10 @@ def process(frame, frame_count=0):
                 color, text = (0, 255, 0), f"{num}"
             else:
                 color, text = (0, 165, 255), ("?" if mode == "static" else "")
-            if height_prior.is_hidden(b):   # 真後ろに隠れている（分けてできた奥の）枠は紫で、番号の後ろに h
+            if height_prior.is_split_back(b):   # 分けてできた奥の枠（推定の枠）は紫で、番号の後ろに h
                 color, text = (255, 0, 255), text + "h"
+            elif height_prior.is_hidden(b):     # 重なりで判定した奥の枠（検出器が出した枠）は色を変えず、番号の後ろに h
+                text = text + "h"
             if VERBOSE:
                 print(f"{'📌' if num is not None else '🔍'} {text or '-':>2} {pos_text(b)} 確信度: {float(b[4]):.2f}")
             items.append((x1, y1, x2, y2, color, text))
@@ -1241,12 +1391,13 @@ def process(frame, frame_count=0):
         map_builds += 1
 
     if mode == "static":
-        history.append(([(n, b.copy()) for n, b in ref_boxes], last_field_canvas))
+        # 3つ目は「この静止モードで番号が決まり、マップを作った後か」
+        history.append(([(n, b.copy()) for n, b in ref_boxes], last_field_canvas, map_items is not None))
         if SAVE_EVAL:
             # 番号が決まった後なら、この時点の記録の候補を積む（保存は投擲モードに切り替わる直前に1つだけ）
             # 最初の静止モード（初期配置。公式配置の並びで番号を付ける）は評価の対象にしないので記録しない
             decided_now = map_items is not None and dets is not None and not formation_fill_enabled
-            eval_hist.append((frame, make_eval_record(frame, frame_count, boxes, labels, flat)) if decided_now else None)
+            eval_hist.append((frame, make_eval_record(frame, frame_count, boxes, labels_for_eval, flat)) if decided_now else None)
 
     if mode == "static":
         if formation_fill_enabled:
@@ -1255,7 +1406,10 @@ def process(frame, frame_count=0):
             label1 = f"Mode: STATIC (reading digits {DIGIT_READ_CHECKS - digit_read_left}/{DIGIT_READ_CHECKS})"
         else:
             label1 = "Mode: STATIC (IDs fixed)"
-        label2 = f"Auto switch  [T] THROWING  (trigger {to_throw_run}/{TO_THROW_CHECKS})"
+        if hold_left > 0:
+            label2 = f"Manual hold  auto switch off ({hold_left * PROCESS_INTERVAL_SEC:.0f} s)  [T] THROWING"
+        else:
+            label2 = f"Auto switch  [T] THROWING  (trigger {to_throw_run}/{TO_THROW_CHECKS})"
         color = (0, 200, 0)
     else:
         label1 = "Mode: THROWING (map frozen)"
@@ -1296,7 +1450,7 @@ def worker_loop():
             while not key_queue.empty():
                 k = key_queue.get_nowait()
                 if k == "s":
-                    enter_static("手動")
+                    enter_static("手動", manual=True)
                 elif k == "t":
                     enter_throwing("手動", rollback=False)
             t0 = time.perf_counter()
