@@ -190,10 +190,47 @@ def get_obstacle_info(target_num, skittle_coords, threshold=0.225, skittle_diame
     near_count = len(near_dirs - close_dirs)
     return flags, close_count, near_count, has_rear
 
-def get_fall_offset():
-    """倒れたスキットルの移動量を返す（dx, dy）。
-    距離は1m付近にピーク（裾の長い分布）、方向は奥(投擲方向)を中心に左右にブレる"""
-    distance = min(5.0, random.lognormvariate(0.0, 0.6))
+# 投げた距離（狙った的のy座標、0.5m刻み）ごとの「的自身が当たって動いた距離」の
+# 実測ヒストグラム（throw_logsの「スキットル配置」→「スキットル配置（投擲後）」を
+# 番号ごとに比較、成功・ガシャ（複数本倒れた）のみ、カメラの番号取り違えと思われる
+# 2.0m超の移動は除外。distanceは0.1m単位に丸めてカメラの格子解像度に合わせている。
+# 2026-12-22時点、Sheets直接集計、335件。6.0m以上はサンプルが少ない(n=31)ため
+# 1つにまとめている。距離は3.5m〜5.0mで伸び、5.0mを超えると逆に短くなる傾向が
+# あったが、6.0m以上はサンプル不足で確証は無い）
+_TARGET_FALL_DIST_HIST_BY_THROW_DIST = {
+    3.5: {0.0: 14, 0.1: 7, 0.2: 1, 0.3: 1, 0.4: 1, 0.5: 2, 0.6: 3, 0.7: 2, 0.8: 1, 1.1: 3, 1.4: 1, 1.6: 1},
+    4.0: {0.0: 24, 0.1: 16, 0.2: 7, 0.3: 5, 0.4: 7, 0.5: 4, 0.6: 4, 0.7: 4, 0.8: 1, 0.9: 2, 1.1: 4, 1.2: 4, 1.3: 1, 1.6: 1, 1.7: 1},
+    4.5: {0.0: 23, 0.1: 6, 0.2: 4, 0.3: 5, 0.4: 10, 0.5: 6, 0.6: 1, 0.7: 5, 0.8: 5, 0.9: 7, 1.0: 4, 1.1: 3, 1.2: 3, 1.4: 1, 1.5: 1, 1.6: 1, 1.7: 1},
+    5.0: {0.0: 13, 0.1: 4, 0.2: 2, 0.3: 4, 0.4: 2, 0.5: 2, 0.6: 6, 0.7: 2, 0.8: 2, 0.9: 4, 1.0: 3, 1.1: 1, 1.2: 1, 1.4: 1, 1.5: 1, 1.6: 1, 1.7: 1, 1.8: 2},
+    5.5: {0.0: 16, 0.1: 6, 0.2: 3, 0.3: 2, 0.4: 1, 0.5: 1, 0.6: 3, 0.7: 2, 0.8: 3, 0.9: 2, 1.2: 1, 1.3: 2, 1.4: 1, 1.7: 1},
+    6.0: {0.0: 16, 0.1: 2, 0.2: 1, 0.3: 1, 0.4: 2, 0.5: 3, 0.6: 2, 0.7: 1, 0.9: 2, 1.1: 1},   # 6.0m以上(n=31)をまとめたもの
+}
+
+# 巻き込まれて（ガシャ・得点あり失敗で）倒れたスキットル自身の移動距離の実測
+# ヒストグラム。上と同じthrow_logsデータから、「動いた」と判定された743件を
+# 的からの距離では分けずにまとめたもの（距離別の実測はまだ無いため）。2026-12-22時点
+_COLLATERAL_FALL_DIST_HIST = {
+    0.1: 492, 0.2: 50, 0.3: 15, 0.4: 24, 0.5: 20, 0.6: 23, 0.7: 16, 0.8: 21,
+    0.9: 14, 1.0: 11, 1.1: 7, 1.2: 5, 1.3: 6, 1.4: 2, 1.6: 9, 1.7: 15, 1.8: 6, 1.9: 5, 2.0: 2,
+}
+
+def _sample_fall_distance(hist):
+    """ヒストグラム（距離→件数）から件数を重みにして実測値を1つそのまま
+    抜き出す（分布を当てはめず、観測値自体を再サンプリングする）"""
+    return random.choices(list(hist.keys()), weights=list(hist.values()), k=1)[0]
+
+def get_fall_offset(throw_dist=None):
+    """倒れたスキットルの移動量を返す（dx, dy）。距離はthrow_logsの実測データ
+    からそのまま再サンプリングする（lognormal等への当てはめはしない）。
+    throw_distが渡された時（的自身が倒れた場合）は投げた距離ごとの
+    ヒストグラムを、渡されない時（巻き込みで倒れた場合）は全体をまとめた
+    ヒストグラムを使う。方向（角度）は実測データが無いため、従来通り
+    奥(投擲方向)を中心に左右にブレるという仮定のまま"""
+    if throw_dist is not None:
+        bucket = min(_TARGET_FALL_DIST_HIST_BY_THROW_DIST, key=lambda b: abs(b - throw_dist))
+        distance = _sample_fall_distance(_TARGET_FALL_DIST_HIST_BY_THROW_DIST[bucket])
+    else:
+        distance = _sample_fall_distance(_COLLATERAL_FALL_DIST_HIST)
     angle_deg = random.gauss(0, 30)
     angle_rad = math.radians(angle_deg)
     dx = distance * math.sin(angle_rad)
@@ -271,16 +308,24 @@ def _gasha_prob_for_candidate_count(n):
 # 1人あたりのサンプルが少なすぎるため行わず、全員共通の値として使う
 _COLLATERAL_DIRECTION_FACTOR = 0.42
 
-# 実際に記録されたガシャの倒れた本数の内訳（2026-12-08時点、Postgres
-# throw_logsのgasha_count列から直接集計、テストデータ除く、全61件）。件数
-# 自体をrandom.choicesの重みとしてそのまま使うため、観測値をブレンドせず
-# 直接反映する。2026-12-01時点（35件）では6〜9本が1件も無かったが、
-# 6本・9本に1件ずつ観測され、単にサンプル不足だった可能性が高いことが
-# 裏付けられた（7・8・12本は依然0件）
-_GASHA_COUNT_WEIGHTS = {2: 37, 3: 11, 4: 6, 5: 2, 6: 1, 9: 1, 10: 1, 11: 2}
-# _GASHA_COUNT_WEIGHTS自体は変わらないので、その合計も_expected_partial_hit_value
-# が呼ばれるたび計算し直さず1回だけ計算しておく
-_GASHA_COUNT_TOTAL_WEIGHT = sum(_GASHA_COUNT_WEIGHTS.values())
+# ガシャで実際に倒れた本数の内訳を、投げる前の盤面の密集度
+# （_board_close_pairsが返す「0.5m以内のペア数」）別に分けた実測分布
+# （2026-12-22時点、throw_logsの「倒れたスキットル番号」列と「スキットル配置」
+# （投げる前）から直接集計、全367件）。密集度が高いほど倒れる本数も
+# はっきり増える傾向が出ている（平均：0〜9ペア=2.51本、10〜24=3.33本、
+# 25〜44=4.16本、45〜64=5.56本、65以上=7.92本。close_pairsと倒れた本数の
+# Pearson相関r=0.598）。キーは「このペア数未満ならこのバケット」という
+# 上限（最後のNoneは上限無し＝catch-all）。以前の_GASHA_COUNT_WEIGHTS
+# （密集度を区別しない一律の分布、全61件）はこれに置き換えた
+_GASHA_COUNT_WEIGHTS_BY_DENSITY = [
+    (10, {2: 25, 3: 13, 4: 2, 6: 1}),
+    (25, {2: 39, 3: 23, 4: 16, 5: 8, 6: 4, 9: 2, 10: 2}),
+    (45, {2: 34, 3: 10, 4: 11, 5: 18, 6: 11, 7: 8, 8: 1, 9: 4, 10: 1}),
+    (65, {2: 12, 3: 9, 4: 5, 5: 10, 6: 12, 7: 5, 8: 6, 9: 8, 10: 3, 11: 2}),
+    (None, {2: 6, 3: 3, 4: 1, 5: 7, 6: 4, 7: 4, 8: 2, 9: 8, 10: 12, 11: 9, 12: 6}),
+]
+# 各バケットの重みの合計も、呼ばれるたび計算し直さず1回だけ計算しておく
+_GASHA_COUNT_TOTAL_WEIGHT_BY_DENSITY = [sum(w.values()) for _, w in _GASHA_COUNT_WEIGHTS_BY_DENSITY]
 
 def _weighted_sample_without_replacement(candidates, weights, k):
     candidates = list(candidates)
@@ -323,6 +368,30 @@ def _collateral_candidates(target_num, coords_dict):
             weights.append((1.0 / (dist + 0.1)) * direction_mult)
     return candidates, weights
 
+def _board_close_pairs(coords_dict):
+    """盤面全体（狙った的に関係なく）で、_COLLATERAL_RADIUS_M以内にある
+    スキットルの組の数。ガシャで何本倒れるかの実測分布（_GASHA_COUNT_WEIGHTS_BY_DENSITY）
+    を選ぶのに使う密集度の指標。throw_logsの実データで、倒れた本数に
+    依存しない（投げる前の盤面だけで決まる）指標として検証済み
+    （close_pairsとガシャの倒れた本数のPearson相関 r=0.598、n=367）"""
+    nums = list(coords_dict.keys())
+    count = 0
+    for i in range(len(nums)):
+        ci = coords_dict[nums[i]]
+        for j in range(i + 1, len(nums)):
+            cj = coords_dict[nums[j]]
+            if math.hypot(ci[0] - cj[0], ci[1] - cj[1]) <= _COLLATERAL_RADIUS_M:
+                count += 1
+    return count
+
+def _gasha_count_weights_for(coords_dict):
+    """盤面全体の密集度に応じた、ガシャの倒れた本数の重み（weights, total_weight）を返す"""
+    close_pairs = _board_close_pairs(coords_dict)
+    for (upper, weights), total in zip(_GASHA_COUNT_WEIGHTS_BY_DENSITY, _GASHA_COUNT_TOTAL_WEIGHT_BY_DENSITY):
+        if upper is None or close_pairs < upper:
+            return weights, total
+    return _GASHA_COUNT_WEIGHTS_BY_DENSITY[-1][1], _GASHA_COUNT_TOTAL_WEIGHT_BY_DENSITY[-1]
+
 # ガシャ（2本以上倒れる方）で的自身も倒れた本数に混ざる時の重み。的は投げた
 # 本人からすれば距離0の最優先候補なので、他の候補と同じ式(1/(dist+0.1))に
 # dist=0を当てはめた値（方向補正は的自身には意味が無いため中立の1.0）。
@@ -359,8 +428,9 @@ def _expected_partial_hit_value(target_num, coords_dict):
     （resolve_partial_hitと違い実際には盤面を動かさず、1回サンプリングも
     しない）。ガシャになる確率はresolve_partial_hitと同じ
     _gasha_prob_for_candidate_countを使い、単発ヒットの期待値は候補の
-    番号を重み付き平均、ガシャの期待値は_GASHA_COUNT_WEIGHTSの本数を
-    重み付き平均（_weighted_sample_without_replacementと同じく候補数で
+    番号を重み付き平均、ガシャの期待値は盤面の密集度別の本数分布
+    （_gasha_count_weights_for）の本数を重み付き平均
+    （_weighted_sample_without_replacementと同じく候補数で
     頭打ち）して混ぜ合わせる。個々の候補・本数ごとに分けて評価するわけ
     ではなく単一の期待値（点数の期待値）に潰した上でEV計算に使うため、
     「部分成功でちょうど50に届く」ケースを厳密には区別できない近似で
@@ -378,7 +448,8 @@ def _expected_partial_hit_value(target_num, coords_dict):
     single_hit_value = sum(c * w for c, w in zip(candidates, weights)) / total_w if total_w > 0 else 0.0
     n_neighbors = len(candidates)
     max_k = n_neighbors + 1
-    gasha_value = sum(min(k, max_k) * w for k, w in _GASHA_COUNT_WEIGHTS.items()) / _GASHA_COUNT_TOTAL_WEIGHT
+    gasha_weights_dict, gasha_total_weight = _gasha_count_weights_for(coords_dict)
+    gasha_value = sum(min(k, max_k) * w for k, w in gasha_weights_dict.items()) / gasha_total_weight
     gasha_prob = _gasha_prob_for_candidate_count(n_neighbors)
     return gasha_prob * gasha_value + (1 - gasha_prob) * single_hit_value
 
@@ -387,6 +458,9 @@ def resolve_partial_hit(target_num, coords_dict, move_fn):
     当たるか、複数本まとめて倒れる「ガシャ」（倒した本数が得点）になる
     かは、0.5m以内の候補数が多いほど起きやすいという実データの傾向に
     合わせて段階的に確率を変える。倒れたスキットルはmove_fnで移動させる。
+    ガシャで実際に何本倒れるかは、盤面全体の密集度
+    （_gasha_count_weights_for、throw_logsの実データで密集度と倒れた
+    本数の相関r=0.598を確認済み）に応じた本数分布から選ぶ。
     ガシャ（2本以上倒れる方）は的自身も一緒に倒れることがある（的だけ
     1本倒れるケースは既に「成功」側で扱っているため、ここで的を混ぜて
     良いのは2本以上倒れるガシャの時だけ。単発の「得点あり失敗」側は
@@ -398,19 +472,20 @@ def resolve_partial_hit(target_num, coords_dict, move_fn):
 
     gasha_prob = _gasha_prob_for_candidate_count(len(candidates))
     if random.random() < gasha_prob:
+        gasha_weights_dict, _ = _gasha_count_weights_for(coords_dict)
         count = random.choices(
-            list(_GASHA_COUNT_WEIGHTS.keys()),
-            weights=list(_GASHA_COUNT_WEIGHTS.values()), k=1
+            list(gasha_weights_dict.keys()),
+            weights=list(gasha_weights_dict.values()), k=1
         )[0]
         gasha_candidates = candidates + [target_num]
         gasha_weights = weights + [_TARGET_SELF_FALL_WEIGHT]
         fallen = _weighted_sample_without_replacement(gasha_candidates, gasha_weights, count)
         for n in fallen:
-            move_fn(coords_dict, n)
+            move_fn(coords_dict, n, n == target_num)
         return len(fallen)
     else:
         hit = random.choices(candidates, weights=weights, k=1)[0]
-        move_fn(coords_dict, hit)
+        move_fn(coords_dict, hit, False)   # hitはtarget_numを含まないcandidates由来なので常に巻き込み側
         return hit
 
 # 3.5〜7.0mは全プレイヤー合計のthrow_logs実データ（is_success==1、＝狙った
@@ -466,7 +541,11 @@ def get_success_rate(dist, obstacle_flags, df, close_count=0, near_count=0, pers
     3. 距離±0.5m ＋ 障害物パターン完全一致
     4. 距離±1.0m ＋ 障害物パターン完全一致
     5. 距離完全一致（障害物パターンは問わない）＝ 距離が成功率への影響が
-       一番大きいため、障害物条件を諦めてでも距離の一致を優先する
+       一番大きいため、障害物条件を諦めてでも距離の一致を優先する。
+       ただしこの段階だけは障害物配置を見ずに混ぜた実データなので、密集度
+       ペナルティ（close_penalty/near_penalty）をこの実データ自体にも適用する
+       （そうしないと、密集していない場面の実データが多いと密集ペナルティが
+       ほぼ消えてしまう）
     6. どれも見つからなければ、距離だけで決まる基準値から密集度ペナルティ
        （cold-start用の初期値）を差し引いた値を使う
     ただし6の初期値も、このプレイヤー自身の「密着本数が同じ」過去データが
@@ -515,11 +594,13 @@ def get_success_rate(dist, obstacle_flags, df, close_count=0, near_count=0, pers
         dist_exact,
     ]
 
-    for stage_mask in stages:
+    for i, stage_mask in enumerate(stages):
         matched = df[stage_mask]
         n = len(matched)
         if n > 0:
             actual_rate = (matched['is_success'] == 1).mean()
+            if i == len(stages) - 1:   # 障害物パターンを問わない最後の段階だけ、実データにも密集度ペナルティを適用する
+                actual_rate = max(0.05, actual_rate - close_penalty - near_penalty)
             weight = n / (n + K)
             return base * (1 - weight) + actual_rate * weight
 
@@ -673,12 +754,14 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
             flag_count_cache[num] = (sum(flags.values()), has_rear)
         return flag_count_cache[num]
 
-    def move_skittle(coords_dict, num):
-        """num番のスキットルを倒れた位置に移動"""
+    def move_skittle(coords_dict, num, is_target=False):
+        """num番のスキットルを倒れた位置に移動。is_target=Trueなら狙った的
+        自身が倒れたケース（投げた距離ごとの実測ヒストグラムを使う）、
+        Falseなら巻き込まれて倒れたケース（全体の実測ヒストグラムを使う）"""
         if coords_dict.get(num) is None:
             return
         x, y = coords_dict[num]
-        dx, dy = get_fall_offset()
+        dx, dy = get_fall_offset(throw_dist=y if is_target else None)
         new_x = max(-2.0, min(2.0, x + dx))
         new_y = max(0.1, min(10.0, y + dy))
         coords_dict[num] = (new_x, new_y)
@@ -915,7 +998,7 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
         if result < my_rate:
             ms += target_num
             mm = 0
-            move_skittle(sim_coords, target_num)
+            move_skittle(sim_coords, target_num, is_target=True)
             if ms == 50:
                 win_count += 1
                 continue
@@ -959,7 +1042,7 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
                 if r2 < rate2:
                     ms += best
                     mm = 0
-                    move_skittle(sim_coords, best)
+                    move_skittle(sim_coords, best, is_target=True)
                     if ms == 50:
                         win_count += 1
                         break
@@ -994,7 +1077,7 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
                 if r3 < opp_rate:
                     opp["score"] += opp_target
                     opp["miss"] = 0
-                    move_skittle(sim_coords, opp_target)
+                    move_skittle(sim_coords, opp_target, is_target=True)
                     if opp["score"] == 50:
                         break
                     elif opp["score"] > 50:
