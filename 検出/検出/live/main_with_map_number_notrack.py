@@ -132,7 +132,10 @@ SAVE_VIDEO = False
 #   "inset"    : 枠と番号を描いた映像の左側（検出をしない範囲）に真上マップを重ねる。ウィンドウは1つ
 #   "separate" : 重ねない。マップだけのウィンドウを別に出す
 VIDEO_LAYOUT = "inset"
-OUTPUT_DIR = os.path.join(LIVE_DIR, "output")   # 動画の保存先（プログラムと混ざらないよう、live の中の別フォルダ。無ければ作る）
+OUTPUT_DIR = r"C:\MolkkyCameraOutput"   # 動画・評価データの保存先。評価データの写真（1枚約5MB）や生動画が数GB〜数十GB溜まるため、
+                                         # OneDriveで同期されるプロジェクト内（live の中）には置かない。
+                                         # テザリング時にアップロード分がモバイルデータを圧迫するのを防ぐ
+OLD_OUTPUT_DIR = os.path.join(LIVE_DIR, "output")   # 以前の保存先。試合番号を数えるときだけ見る（同じ日の番号が重ならないように）
 VIDEO_CRF = 18              # 保存する動画の画質（小さいほどきれい・大きいファイル）。処理し直しに使うので、少しきれいめにしている
 
 # 評価実験用の記録。True にすると OUTPUT_DIR/eval_<日時>_g<試合番号>/ に次のものを保存する（evaluate_snapshots.py で採点する）
@@ -290,7 +293,8 @@ stamp = time.strftime("%Y%m%d_%H%M%S")   # 保存するファイルの名前に�
 def _saved_eval_dirs(day):
     """その日の評価用フォルダのうち、記録を1件以上保存したもの（動作確認で何も保存しなかった起動は数えない）"""
     out = []
-    for d in sorted(glob.glob(os.path.join(OUTPUT_DIR, f"eval_{day}_*"))):
+    found = glob.glob(os.path.join(OUTPUT_DIR, f"eval_{day}_*")) + glob.glob(os.path.join(OLD_OUTPUT_DIR, f"eval_{day}_*"))
+    for d in sorted(found, key=os.path.basename):
         p = os.path.join(d, "snapshots.jsonl")
         if os.path.isdir(d) and os.path.exists(p) and os.path.getsize(p) > 0:
             out.append(d)
