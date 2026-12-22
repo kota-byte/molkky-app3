@@ -682,7 +682,9 @@ checks_since_decided = 0
 late_cands = []             # 番号が決まった後に現れた番号なしの枠の候補 [{"box", "probs", "miss", "i", "seen"}, ...]
 hidden_refs = set()         # 真後ろに隠れている枠として消去法で番号を付けた ref_boxes の添字。この静止モードの間は読み直さない
                             #   （検出器が2本を別々に出したフレームでも、そこで読むと手前のスキットルの数字を読んでしまうため）
-carried_numbers = {}        # {digit_slots の添字: 番号}。動いていないので前回（アプリ側の最新の盤面）の番号をそのまま引き継いだもの
+carried_numbers = {}        # {digit_slots の添字: 番号}。アプリ側で番号を入れ替えたスキットルが動いていないので、その番号をそのまま引き継いだもの
+last_pushed_layout = None   # このプログラムが最後にアプリへ送った盤面 [{"n", "x", "y"}, ...]（アプリ側で番号を入れ替えたかを見分ける比較元）
+manual_corrections = []     # アプリ側で番号を入れ替えたスキットル [{"n", "x", "y"}, ...]。動くまで（その位置にいる間）毎回引き継ぐ
 carried_refs = set()        # carried_numbers から ref_boxes に引き継いだ添字。読み直し・重複チェックの対象から外す
 ref_system_decided = {}     # {ref_boxes の添字: (番号, 平均確率)}。引き継ぎで上書きする前の、システム自身の数字認識の結果
                             #   （評価実験用の記録はこちらを使う。アプリ側で直した番号ではなく、カメラが実際に読んだ番号を残すため）
@@ -749,6 +751,7 @@ def push_layout_to_app(map_items, H):
     読み取りで約4秒、漏れた分の追加読み取りでさらに数秒）、その途中で投げられる・
     スクリプトが終了するとアプリ側に未完成の盤面（一部のスキットルが「配置されて
     いない」ことになった状態）がそのまま残ってしまうため"""
+    global last_pushed_layout
     if APP_DB_URL is None or H is None:
         return None
     if len(map_items) < N_SKITTLES:
@@ -776,6 +779,7 @@ def push_layout_to_app(map_items, H):
         )
         cur.close()
         conn.close()
+        last_pushed_layout = coords_list
         print(f"📡 {now_str()} 盤面をアプリへ送信しました（{identity}, {len(coords_list)}本）")
         notify_layout_detected(len(coords_list))
     except Exception as e:
@@ -808,6 +812,49 @@ def fetch_app_layout():
         return None
     except Exception as e:
         print(f"⚠️ アプリの盤面の読み込みに失敗しました: {e}")
+
+
+def _match_layouts(a, b, tol):
+    """2つの盤面 [{"n", "x", "y"}, ...] の間で同じスキットル同士を対応付ける（距離の合計が最小、tol 以内だけ）。
+    同じ位置（0.1m 刻みに丸めた座標が同じになる密集など）に2本あるときは、同じ番号同士を優先する。
+    [(a の添字, b の添字), ...] を返す"""
+    if not a or not b:
+        return []
+    pa = np.array([(c["x"], c["y"]) for c in a], dtype=float)
+    pb = np.array([(c["x"], c["y"]) for c in b], dtype=float)
+    dist = np.hypot(pa[:, None, 0] - pb[None, :, 0], pa[:, None, 1] - pb[None, :, 1])
+    same = np.array([[int(ca["n"]) == int(cb["n"]) for cb in b] for ca in a])
+    rows, cols = linear_sum_assignment(dist + np.where(same, 0.0, 1e-3))
+    return [(i, j) for i, j in zip(rows, cols) if dist[i, j] <= tol]
+
+
+def update_manual_corrections(app_layout):
+    """アプリ側の盤面と、このプログラムが最後に送った盤面を比べて、アプリ側で番号を入れ替えた
+    スキットル（同じ位置なのに番号が違う）を manual_corrections に加える。
+    引き継ぐのはこの「入れ替えた」スキットルだけ。アプリの盤面をそのまま全部引き継ぐと、
+    前の試合・前の実行で残った古い盤面や、倒れて立て直す前の位置の番号が、密集した所で
+    すぐ隣の別のスキットルに渡ってしまう（数字は正しく読めているのに入れ替わる）ため。
+    一度入れ替えたスキットルは、動くまで毎回引き継ぐ（送った盤面にはもう入れ替え後の
+    番号が入るので、比べるだけだと次の投擲でカメラの読みに戻ってしまうため）。
+    新しく見つけた入れ替え [{"n", "x", "y"}, ...] を返す"""
+    global manual_corrections
+    if app_layout is None:   # 読み込めなかった（DB 未設定・失敗）。覚えている入れ替えはそのまま
+        return []
+    found = []
+    if last_pushed_layout:
+        for i, j in _match_layouts(app_layout, last_pushed_layout, APP_MATCH_TOLERANCE_M):
+            if int(app_layout[i]["n"]) != int(last_pushed_layout[j]["n"]):
+                found.append({"n": int(app_layout[i]["n"]), "x": app_layout[i]["x"], "y": app_layout[i]["y"]})
+    for f in found:
+        # 同じ番号・同じ位置の古い入れ替えは、新しい方で置き換える
+        manual_corrections = [c for c in manual_corrections
+                              if c["n"] != f["n"] and np.hypot(c["x"] - f["x"], c["y"] - f["y"]) > APP_MATCH_TOLERANCE_M]
+        manual_corrections.append(f)
+    # アプリ側の盤面にもう無い入れ替え（ピンのリセット・新しい試合・倒れた番号の削除など）は捨てる
+    kept = {j for j, a in _match_layouts(manual_corrections, app_layout, APP_MATCH_TOLERANCE_M)
+            if int(manual_corrections[j]["n"]) == int(app_layout[a]["n"])}
+    manual_corrections = [c for j, c in enumerate(manual_corrections) if j in kept]
+    return found
 
 
 # ==========================================
@@ -1242,15 +1289,23 @@ def process(frame, frame_count=0):
                     digit_slots = boxes.copy()
                     carried_numbers.clear()
                     app_layout = fetch_app_layout() if H is not None else None
-                    if app_layout:
+                    # 引き継ぐのは、アプリ側で番号を入れ替えたスキットルだけ（それ以外は毎回カメラの読みで決める）
+                    new_swaps = update_manual_corrections(app_layout)
+                    if new_swaps:
+                        print(f"✏️ {now_str()} アプリ側で番号が入れ替えられていました: "
+                              + ", ".join(str(c["n"]) for c in sorted(new_swaps, key=lambda c: c["n"])))
+                    if manual_corrections and len(digit_slots):
                         pts = np.array([field_point(b) for b in digit_slots])
                         pts[:, 0] -= fm.FIELD_WIDTH_M / 2.0
-                        app_pts = np.array([(c["x"], c["y"]) for c in app_layout])
+                        app_pts = np.array([(c["x"], c["y"]) for c in manual_corrections])
                         dist = np.hypot(pts[:, None, 0] - app_pts[None, :, 0], pts[:, None, 1] - app_pts[None, :, 1])
                         rows, cols = linear_sum_assignment(dist)
                         for i, c in zip(rows, cols):
                             if dist[i, c] <= APP_MATCH_TOLERANCE_M:
-                                carried_numbers[i] = int(app_layout[c]["n"])
+                                carried_numbers[i] = int(manual_corrections[c]["n"])
+                        # 今の位置に見つからなかった入れ替え＝そのスキットルは動いた（倒れた）ので、もう引き継がない
+                        still = set(int(n) for n in carried_numbers.values())
+                        manual_corrections[:] = [c for c in manual_corrections if int(c["n"]) in still]
                         counts = Counter(carried_numbers.values())
                         dup_nums = {num for num, cnt in counts.items() if cnt > 1}
                         if dup_nums:
