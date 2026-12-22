@@ -287,17 +287,22 @@ def _other_rate_for(flag_count, has_rear=False):
 # 側（0.52近辺）に寄ってきており、密着ペアはむしろ2本まとめてドミノ式に
 # 倒れやすい、という傾向が見えている（3〜5本は散らばった配置が多く、
 # 1本だけ倒れて他は無事というパターンが相対的に多い可能性がある）
-_GASHA_PROB_LOW = 0.48   # 0〜2本（前回0.23、実データ27件: 観測0.52）
-_GASHA_PROB_MID = 0.52   # 3〜5本（前回0.45、実データ12件: 観測0.58）
-_GASHA_PROB_HIGH = 0.73  # 6本以上（前回0.70、実データ19件: 観測0.79）
+# (候補数の上限（この本数以下ならこの確率）, ガシャになる確率)。最後のNoneは上限無し。
+# 2026-12-23、巻き込み半径を1.0mに広げたのに合わせて、その半径で数えた候補数で集計し直した
+# （throw_logsシートの「得点あり失敗」「ガシャ」のうち初手ブレイク以外・候補1本以上の189件、
+# kota含む。全体の割合0.661へK=4件分寄せた値）。それ以前の値（0.5m基準、58件から推定）は
+# 0.48/0.52/0.73
+_GASHA_PROB_BY_CAND_COUNT = [
+    (2, 0.51),     # 1〜2本（実データ 10/21 = 0.48）
+    (5, 0.64),     # 3〜5本（実データ 27/42 = 0.64）
+    (None, 0.70),  # 6本以上（実データ 88/126 = 0.70）
+]
 
 def _gasha_prob_for_candidate_count(n):
-    if n <= 2:
-        return _GASHA_PROB_LOW
-    elif n <= 5:
-        return _GASHA_PROB_MID
-    else:
-        return _GASHA_PROB_HIGH
+    for upper, prob in _GASHA_PROB_BY_CAND_COUNT:
+        if upper is None or n <= upper:
+            return prob
+    return _GASHA_PROB_BY_CAND_COUNT[-1][1]
 
 # throw_logsの「得点あり失敗」かつ密着フラグが1方向だけ立っている行
 # （＝倒れたのがほぼ確実にその方向と推定できるケース）を母数込みで集計した
@@ -338,10 +343,19 @@ def _weighted_sample_without_replacement(candidates, weights, k):
         weights.pop(idx)
     return chosen
 
-# 巻き込み候補とみなす狙った的からの距離。2026-12-01時点ではまだ
-# 検証中の値（hit_no+投擲前座標の実データ8件では中央値0.78m・1.0m以内で
-# 75%捕捉という結果が出ており、0.5mは狭すぎる可能性がある）
-_COLLATERAL_RADIUS_M = 0.5
+# 巻き込み候補とみなす狙った的からの距離。2026-12-23に0.5m→1.0mへ変更。
+# throw_logsシート（kota含む）で、得点あり失敗で倒れた1本が的から0.5m以内にあったのは
+# 34%だけ（中央値0.64m、1.0m以内なら69〜71%）で、0.5mでは候補0本と判定された投擲の一部が
+# 実際には得点していた。backtest_sim.pyと同じ予測を、古い60%で表を作り新しい40%（326投）で
+# 評価したところ、4分類のBrierスキルは0.5mの+0.008に対し0.7〜1.2mで+0.027〜+0.030、
+# 対数損失は1.57→1.32（1.0m）に改善。0.7m〜1.2mの差は誤差程度だったため、
+# 単発ヒットの捕捉率が7割になる1.0mを採用
+_COLLATERAL_RADIUS_M = 1.0
+
+# 盤面の密集度（_board_close_pairs、ガシャで倒れる本数の分布を選ぶ指標）に使う半径。
+# _GASHA_COUNT_WEIGHTS_BY_DENSITYのバケットはこの0.5mで数えたペア数から作ったため、
+# 巻き込み候補の半径（_COLLATERAL_RADIUS_M）を変えてもこちらは0.5mのまま固定する
+_DENSITY_PAIR_RADIUS_M = 0.5
 
 def _collateral_candidates(target_num, coords_dict):
     """targetの周囲_COLLATERAL_RADIUS_M以内にある候補番号と、それぞれの
@@ -369,7 +383,7 @@ def _collateral_candidates(target_num, coords_dict):
     return candidates, weights
 
 def _board_close_pairs(coords_dict):
-    """盤面全体（狙った的に関係なく）で、_COLLATERAL_RADIUS_M以内にある
+    """盤面全体（狙った的に関係なく）で、_DENSITY_PAIR_RADIUS_M以内にある
     スキットルの組の数。ガシャで何本倒れるかの実測分布（_GASHA_COUNT_WEIGHTS_BY_DENSITY）
     を選ぶのに使う密集度の指標。throw_logsの実データで、倒れた本数に
     依存しない（投げる前の盤面だけで決まる）指標として検証済み
@@ -380,7 +394,7 @@ def _board_close_pairs(coords_dict):
         ci = coords_dict[nums[i]]
         for j in range(i + 1, len(nums)):
             cj = coords_dict[nums[j]]
-            if math.hypot(ci[0] - cj[0], ci[1] - cj[1]) <= _COLLATERAL_RADIUS_M:
+            if math.hypot(ci[0] - cj[0], ci[1] - cj[1]) <= _DENSITY_PAIR_RADIUS_M:
                 count += 1
     return count
 
