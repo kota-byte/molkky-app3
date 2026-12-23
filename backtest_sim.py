@@ -32,11 +32,14 @@ kota（実験者）の投擲もデフォルトで含める（モデルの調整�
   python backtest_sim.py
   python backtest_sim.py --win --n-sim 300
   python backtest_sim.py --csv backtest_result.csv
+  python backtest_sim.py --save-data snap.pkl   # データを保存し、以降 --data snap.pkl で同じデータで比べる
+  ※保存したデータには被験者の投擲記録が入るので、リポジトリやOneDriveの外に置くこと
 """
 import argparse
 import json
 import math
 import os
+import pickle
 import random
 import sys
 from collections import Counter, defaultdict
@@ -132,7 +135,7 @@ def predict_throw(target, coords, df_hist):
     cands, _ = se._collateral_candidates(target, coords)
     p_other = (1 - rate) * other
     if cands:
-        gp = se._gasha_prob_for_candidate_count(len(cands))
+        gp = se._gasha_prob_for_candidate_count(se._near_candidate_count(target, coords))
         probs = {"成功": rate, "得点あり失敗": p_other * (1 - gp),
                  "ガシャ（複数本倒れた）": p_other * gp, "完全ミス": (1 - rate) * (1 - other)}
         w, total = se._gasha_count_weights_for(coords)
@@ -199,10 +202,19 @@ def main():
     ap.add_argument("--exclude-kota", action="store_true", help="実験者kotaの投擲を除く（被験者だけで見るとき）")
     ap.add_argument("--csv", help="1投ごとの予測と結果をCSVに書き出す")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--save-data", help="読み込んだデータをこのファイル（pickle）に保存する（比較用に同じデータを使い回すため）")
+    ap.add_argument("--data", help="--save-dataで保存したデータを読み込む（Sheets/Postgresに接続しない）")
     args = ap.parse_args()
 
     print("データを読み込み中...", flush=True)
-    throws, matches, pg = load_data()
+    if args.data:
+        with open(args.data, "rb") as f:
+            throws, matches, pg = pickle.load(f)
+    else:
+        throws, matches, pg = load_data()
+    if args.save_data:
+        with open(args.save_data, "wb") as f:
+            pickle.dump((throws, matches, pg), f)
     pg["ts"] = pd.to_datetime(pg["timestamp"], errors="coerce")
     for c in se.DIRS:
         pg[c] = pg[c].fillna(0).astype(int)

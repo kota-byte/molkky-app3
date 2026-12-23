@@ -288,14 +288,13 @@ def _other_rate_for(flag_count, has_rear=False):
 # 倒れやすい、という傾向が見えている（3〜5本は散らばった配置が多く、
 # 1本だけ倒れて他は無事というパターンが相対的に多い可能性がある）
 # (候補数の上限（この本数以下ならこの確率）, ガシャになる確率)。最後のNoneは上限無し。
-# 2026-12-23、巻き込み半径を1.0mに広げたのに合わせて、その半径で数えた候補数で集計し直した
-# （throw_logsシートの「得点あり失敗」「ガシャ」のうち初手ブレイク以外・候補1本以上の189件、
-# kota含む。全体の割合0.661へK=4件分寄せた値）。それ以前の値（0.5m基準、58件から推定）は
-# 0.48/0.52/0.73
+# 0.5m以内の候補数で数えた値（12/08時点の58件から推定）。
+# 2026-12-23に一時、巻き込み半径1.0m用に集計し直した表（1〜2本0.51／3〜5本0.64／6本以上0.70、
+# 189件）に置き換えたが、計算時間を気にして半径を0.5mに戻したため、この表も元に戻した
 _GASHA_PROB_BY_CAND_COUNT = [
-    (2, 0.51),     # 1〜2本（実データ 10/21 = 0.48）
-    (5, 0.64),     # 3〜5本（実データ 27/42 = 0.64）
-    (None, 0.70),  # 6本以上（実データ 88/126 = 0.70）
+    (2, 0.48),     # 0〜2本（前回0.23、実データ27件: 観測0.52）
+    (5, 0.52),     # 3〜5本（前回0.45、実データ12件: 観測0.58）
+    (None, 0.73),  # 6本以上（前回0.70、実データ19件: 観測0.79）
 ]
 
 def _gasha_prob_for_candidate_count(n):
@@ -343,24 +342,50 @@ def _weighted_sample_without_replacement(candidates, weights, k):
         weights.pop(idx)
     return chosen
 
-# 巻き込み候補とみなす狙った的からの距離。2026-12-23に0.5m→1.0mへ変更。
+# 巻き込み候補とみなす狙った的からの距離。2026-12-23に0.5m→1.0mへ一度変更した。
 # throw_logsシート（kota含む）で、得点あり失敗で倒れた1本が的から0.5m以内にあったのは
 # 34%だけ（中央値0.64m、1.0m以内なら69〜71%）で、0.5mでは候補0本と判定された投擲の一部が
 # 実際には得点していた。backtest_sim.pyと同じ予測を、古い60%で表を作り新しい40%（326投）で
 # 評価したところ、4分類のBrierスキルは0.5mの+0.008に対し0.7〜1.2mで+0.027〜+0.030、
 # 対数損失は1.57→1.32（1.0m）に改善。0.7m〜1.2mの差は誤差程度だったため、
-# 単発ヒットの捕捉率が7割になる1.0mを採用
-_COLLATERAL_RADIUS_M = 1.0
+# 単発ヒットの捕捉率が7割になる1.0mを採用した。
+# ただし半径を広げると候補が増えてシミュレーションが4〜11%遅くなる（盤面による）ため、
+# 同日、ユーザーの判断で一旦0.5mに戻した（精度は上の通り1.0mの方が良い）
+_COLLATERAL_RADIUS_M = 0.5
 
 # 盤面の密集度（_board_close_pairs、ガシャで倒れる本数の分布を選ぶ指標）に使う半径。
 # _GASHA_COUNT_WEIGHTS_BY_DENSITYのバケットはこの0.5mで数えたペア数から作ったため、
 # 巻き込み候補の半径（_COLLATERAL_RADIUS_M）を変えてもこちらは0.5mのまま固定する
 _DENSITY_PAIR_RADIUS_M = 0.5
 
+# 半径で区切らず、的からの距離ごとの「倒れやすさ」の実測曲線で全スキットルに重みを付ける方式
+# （True）か、_COLLATERAL_RADIUS_M以内だけを候補にして1/(dist+0.1)で重みを付ける方式（False）か。
+# 曲線はthrow_logsシートの得点あり失敗・ガシャ（初手以外、kota含む）で、各スキットルが
+# 倒れたかどうかを的からの距離に対して a*exp(-d/λ)+floor で最尤推定したもの
+# （0.3mで0.26、0.5mで0.16、1.0mで0.07、それ以遠も0.045程度で横ばい）
+_COLLATERAL_USE_DECAY = False
+_COLLATERAL_DECAY_A = 0.558
+_COLLATERAL_DECAY_LAMBDA_M = 0.309
+_COLLATERAL_DECAY_FLOOR = 0.045
+# 曲線方式でのガシャ時の的自身の重み（ガシャで的自身も倒れる割合の実測69%を再現する値）
+_TARGET_SELF_FALL_WEIGHT_DECAY = 0.7
+
+def _collateral_fall_weight(dist):
+    return _COLLATERAL_DECAY_A * math.exp(-dist / _COLLATERAL_DECAY_LAMBDA_M) + _COLLATERAL_DECAY_FLOOR
+
+def _near_candidate_count(target_num, coords_dict):
+    """ガシャになる確率（_gasha_prob_for_candidate_count）の区分に使う、的から
+    _COLLATERAL_RADIUS_M以内にある他のスキットルの本数。どちらの方式でもこの本数で区分する"""
+    t = coords_dict.get(target_num)
+    if t is None:
+        return 0
+    return sum(1 for n, c in coords_dict.items()
+               if n != target_num and c is not None and math.hypot(c[0] - t[0], c[1] - t[1]) <= _COLLATERAL_RADIUS_M)
+
 def _collateral_candidates(target_num, coords_dict):
-    """targetの周囲_COLLATERAL_RADIUS_M以内にある候補番号と、それぞれの
-    巻き込まれやすさの重みを返す（resolve_partial_hitとEV計算側の
-    _expected_partial_hit_valueの両方から使う共通ロジック）"""
+    """巻き込まれうる候補番号と、それぞれの巻き込まれやすさの重みを返す
+    （resolve_partial_hitとEV計算側の_expected_partial_hit_valueの両方から使う
+    共通ロジック）。_COLLATERAL_USE_DECAYで方式が変わる"""
     target_coord = coords_dict.get(target_num)
     if target_coord is None:
         return [], []
@@ -372,7 +397,11 @@ def _collateral_candidates(target_num, coords_dict):
         dx = c[0] - target_coord[0]
         dy = c[1] - target_coord[1]
         dist = math.sqrt(dx**2 + dy**2)
-        if dist <= _COLLATERAL_RADIUS_M:
+        if _COLLATERAL_USE_DECAY:
+            candidates.append(n)
+            direction_mult = 1.0 - _COLLATERAL_DIRECTION_FACTOR * (dx / dist if dist > 0 else 0)
+            weights.append(_collateral_fall_weight(dist) * direction_mult)
+        elif dist <= _COLLATERAL_RADIUS_M:
             candidates.append(n)
             # 近いほど重みが大きい。実データ上、狙った的より左側にある
             # 候補の方が右側にある候補より巻き込まれやすい傾向があった
@@ -464,7 +493,7 @@ def _expected_partial_hit_value(target_num, coords_dict):
     max_k = n_neighbors + 1
     gasha_weights_dict, gasha_total_weight = _gasha_count_weights_for(coords_dict)
     gasha_value = sum(min(k, max_k) * w for k, w in gasha_weights_dict.items()) / gasha_total_weight
-    gasha_prob = _gasha_prob_for_candidate_count(n_neighbors)
+    gasha_prob = _gasha_prob_for_candidate_count(_near_candidate_count(target_num, coords_dict))
     return gasha_prob * gasha_value + (1 - gasha_prob) * single_hit_value
 
 def resolve_partial_hit(target_num, coords_dict, move_fn):
@@ -484,7 +513,7 @@ def resolve_partial_hit(target_num, coords_dict, move_fn):
     if not candidates:
         return 0
 
-    gasha_prob = _gasha_prob_for_candidate_count(len(candidates))
+    gasha_prob = _gasha_prob_for_candidate_count(_near_candidate_count(target_num, coords_dict))
     if random.random() < gasha_prob:
         gasha_weights_dict, _ = _gasha_count_weights_for(coords_dict)
         count = random.choices(
@@ -492,7 +521,7 @@ def resolve_partial_hit(target_num, coords_dict, move_fn):
             weights=list(gasha_weights_dict.values()), k=1
         )[0]
         gasha_candidates = candidates + [target_num]
-        gasha_weights = weights + [_TARGET_SELF_FALL_WEIGHT]
+        gasha_weights = weights + [_TARGET_SELF_FALL_WEIGHT_DECAY if _COLLATERAL_USE_DECAY else _TARGET_SELF_FALL_WEIGHT]
         fallen = _weighted_sample_without_replacement(gasha_candidates, gasha_weights, count)
         for n in fallen:
             move_fn(coords_dict, n, n == target_num)
