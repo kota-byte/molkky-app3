@@ -5,6 +5,7 @@ import random
 import sys
 from contextlib import contextmanager
 
+import numpy as np
 import pandas as pd
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
@@ -583,6 +584,88 @@ def _obstacle_near_mask(df, obstacle_flags):
             mask &= (df[d] == 0)
     return mask
 
+def _rate_arrays(df, dir_count=None):
+    """get_success_rateの計算に使う列を、pandasを通さずに扱えるnumpy配列にまとめる。
+    pandasのSeries演算は1回ごとのオーバーヘッドが大きく、シミュレーション中に
+    何万回も呼ばれるget_success_rateの時間の大半がそれだった（プロファイルで判明）。
+    計算内容は従来のpandas版と同一（欠損値の扱いも、比較はFalse・合計は0扱いで同じ）"""
+    if len(df) == 0:
+        return {"dist": np.zeros(0), "succ": np.zeros(0, dtype=bool),
+                "dirs": np.zeros((0, len(DIRS))), "dir_count": np.zeros(0)}
+    dirs = np.column_stack([pd.to_numeric(df[d], errors="coerce").to_numpy(dtype=float) for d in DIRS])
+    if dir_count is None:
+        dc = np.nansum(dirs, axis=1)
+    else:
+        dc = pd.to_numeric(pd.Series(dir_count), errors="coerce").to_numpy(dtype=float)
+    return {
+        "dist": pd.to_numeric(df["dist"], errors="coerce").to_numpy(dtype=float),
+        "succ": pd.to_numeric(df["is_success"], errors="coerce").to_numpy(dtype=float) == 1,
+        "dirs": dirs,
+        "dir_count": dc,
+    }
+
+def _obstacle_near_mask_np(dirs, obstacle_flags):
+    """_obstacle_near_maskのnumpy版（判定内容は同一）"""
+    n = len(DIRS)
+    flagged_idx = [i for i, d in enumerate(DIRS) if obstacle_flags.get(d, 0)]
+    allowed_idx = set()
+    for i in flagged_idx:
+        allowed_idx.update({(i - 1) % n, i, (i + 1) % n})
+    mask = np.ones(dirs.shape[0], dtype=bool)
+    for i in flagged_idx:
+        mask &= (dirs[:, (i - 1) % n] == 1) | (dirs[:, i] == 1) | (dirs[:, (i + 1) % n] == 1)
+    for i in range(n):
+        if i not in allowed_idx:
+            mask &= (dirs[:, i] == 0)
+    return mask
+
+def _success_rate_from_arrays(dist, obstacle_flags, arr, close_count=0, near_count=0, personalize=True):
+    """get_success_rateの本体（_rate_arraysで作った配列を使う）。ロジックの説明は
+    get_success_rateのdocstringを参照"""
+    close_penalty = _CLOSE_PENALTY_BY_COUNT.get(close_count, _CLOSE_PENALTY_CAP)
+    near_penalty = _CLOSE_PENALTY_BY_COUNT.get(near_count, _CLOSE_PENALTY_CAP) * _NEAR_PENALTY_FACTOR
+    base = max(0.05, BASE_RATE.get(round(dist * 2) / 2, 0.5) - close_penalty - near_penalty)
+
+    if not personalize:
+        return base
+
+    succ = arr["succ"]
+    same_close_count = arr["dir_count"] == close_count
+    n_cc = int(same_close_count.sum())
+    if n_cc > 0:
+        actual_cc_rate = succ[same_close_count].mean()
+        weight_cc = n_cc / (n_cc + K)
+        base = base * (1 - weight_cc) + actual_cc_rate * weight_cc
+
+    dist_arr = arr["dist"]
+    dirs = arr["dirs"]
+    dist_exact = dist_arr == dist
+    diff = np.abs(dist_arr - dist)
+    dist_05 = diff <= 0.5
+    dist_10 = diff <= 1.0
+    flags = np.array([obstacle_flags.get(d, 0) for d in DIRS], dtype=float)
+    obstacle_exact = np.all(dirs == flags, axis=1)
+    obstacle_near = _obstacle_near_mask_np(dirs, obstacle_flags)
+
+    stages = [
+        dist_exact & obstacle_exact,
+        dist_exact & obstacle_near,
+        dist_05 & obstacle_exact,
+        dist_10 & obstacle_exact,
+        dist_exact,
+    ]
+
+    for i, stage_mask in enumerate(stages):
+        n = int(stage_mask.sum())
+        if n > 0:
+            actual_rate = succ[stage_mask].mean()
+            if i == len(stages) - 1:   # 障害物パターンを問わない最後の段階だけ、実データにも密集度ペナルティを適用する
+                actual_rate = max(0.05, actual_rate - close_penalty - near_penalty)
+            weight = n / (n + K)
+            return float(base * (1 - weight) + actual_rate * weight)
+
+    return float(base)
+
 def get_success_rate(dist, obstacle_flags, df, close_count=0, near_count=0, personalize=True, dir_count=None):
     """ベース値（距離別）に過去データの実測値を重み付けして混ぜる。
     一致するデータが見つかるまで、以下の順でマッチング条件を緩める：
@@ -613,48 +696,9 @@ def get_success_rate(dist, obstacle_flags, df, close_count=0, near_count=0, pers
     （pandasのaxis=1方向の合計は遅い）シミュレーション全体で見ると
     無視できないコストになる（プロファイルで判明）。渡されなければ
     従来通りここで計算する"""
-    close_penalty = _CLOSE_PENALTY_BY_COUNT.get(close_count, _CLOSE_PENALTY_CAP)
-    near_penalty = _CLOSE_PENALTY_BY_COUNT.get(near_count, _CLOSE_PENALTY_CAP) * _NEAR_PENALTY_FACTOR
-    base = max(0.05, BASE_RATE.get(round(dist * 2) / 2, 0.5) - close_penalty - near_penalty)
-
     if not personalize:
-        return base
-
-    if dir_count is None:
-        dir_count = df[DIRS].sum(axis=1)
-    same_close_count = dir_count == close_count
-    matched_cc = df[same_close_count]
-    n_cc = len(matched_cc)
-    if n_cc > 0:
-        actual_cc_rate = (matched_cc['is_success'] == 1).mean()
-        weight_cc = n_cc / (n_cc + K)
-        base = base * (1 - weight_cc) + actual_cc_rate * weight_cc
-
-    dist_exact = df['dist'] == dist
-    dist_05 = (df['dist'] - dist).abs() <= 0.5
-    dist_10 = (df['dist'] - dist).abs() <= 1.0
-    obstacle_exact = _obstacle_exact_mask(df, obstacle_flags)
-    obstacle_near = _obstacle_near_mask(df, obstacle_flags)
-
-    stages = [
-        dist_exact & obstacle_exact,
-        dist_exact & obstacle_near,
-        dist_05 & obstacle_exact,
-        dist_10 & obstacle_exact,
-        dist_exact,
-    ]
-
-    for i, stage_mask in enumerate(stages):
-        matched = df[stage_mask]
-        n = len(matched)
-        if n > 0:
-            actual_rate = (matched['is_success'] == 1).mean()
-            if i == len(stages) - 1:   # 障害物パターンを問わない最後の段階だけ、実データにも密集度ペナルティを適用する
-                actual_rate = max(0.05, actual_rate - close_penalty - near_penalty)
-            weight = n / (n + K)
-            return base * (1 - weight) + actual_rate * weight
-
-    return base
+        return _success_rate_from_arrays(dist, obstacle_flags, None, close_count, near_count, personalize=False)
+    return _success_rate_from_arrays(dist, obstacle_flags, _rate_arrays(df, dir_count), close_count, near_count)
 
 def get_candidate_rates(target_num, coords_dict, df):
     """画面2のTOP3表示用に、target_numを狙った場合の的中率（ちょうど
@@ -765,6 +809,8 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
     # pandasのaxis=1方向の合計は遅く、プロファイルで無視できないコストだと
     # 判明した。このチャンク全体で1回だけ計算して使い回す
     _df_dir_count = df[DIRS].sum(axis=1)
+    # get_success_rateが使う列をnumpy配列にしたもの。これもチャンク全体で1回だけ作る
+    _rate_arr = _rate_arrays(df, _df_dir_count)
 
     def get_rate_for(num, coords_dict, personalize=True):
         """現在の配置に基づいてnum番の成功率を計算（キャッシュ付き）。
@@ -779,7 +825,7 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
         d, obs_tuple = rate_key_cache[num]
         key = (d, obs_tuple, close_count, near_count, personalize)
         if key not in rate_memo:
-            rate_memo[key] = get_success_rate(d, obs, df, close_count, near_count, personalize=personalize, dir_count=_df_dir_count)
+            rate_memo[key] = _success_rate_from_arrays(d, obs, _rate_arr, close_count, near_count, personalize=personalize)
         return rate_memo[key]
 
     def get_partial_hit_value(num, coords_dict):
@@ -1163,7 +1209,38 @@ def _simulate_candidate_chunk(target_num, my_score, my_miss, opponents, skittle_
 # （os.cpu_count()がNone/1を返す）環境、またはプロセスプール自体が作れない
 # 環境（サンドボックス等）では並列化を使わず、常に動く直列計算にフォール
 # バックする
-_MAX_WORKERS = min(os.cpu_count() or 1, 8)
+def _effective_cpu_count():
+    """このプロセスが実際に使えるCPU数。クラウド（Streamlit Community Cloud等の
+    コンテナ）では、os.cpu_count()がホスト全体のCPU数を返す一方で、コンテナには
+    それより少ないCPU時間しか割り当てられていないことがある。その場合に割り当て
+    以上のプロセスを立ち上げても速くならず、プロセスの起動やデータの受け渡しの
+    分だけCPUを余計に使う（CPU使用量の制限にかかりやすくなる）ため、
+    CPUアフィニティとcgroupのCPUクォータも見て一番小さい値を使う"""
+    counts = [os.cpu_count() or 1]
+    try:
+        counts.append(len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        pass
+    try:   # cgroup v2: "max 100000" または "200000 100000"
+        with open("/sys/fs/cgroup/cpu.max") as f:
+            quota, period = f.read().split()[:2]
+        if quota != "max" and int(period) > 0:
+            counts.append(max(1, int(int(quota) / int(period))))
+    except (OSError, ValueError):
+        try:   # cgroup v1
+            with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") as f:
+                quota = int(f.read())
+            with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us") as f:
+                period = int(f.read())
+            if quota > 0 and period > 0:
+                counts.append(max(1, quota // period))
+        except (OSError, ValueError):
+            pass
+    return min(counts)
+
+_MAX_WORKERS = min(_effective_cpu_count(), 8)
+if mp.current_process().name == "MainProcess":   # 作業プロセス側では表示しない
+    print(f"[sim_engine] workers={_MAX_WORKERS} (os.cpu_count={os.cpu_count()})", file=sys.stderr)
 _executor = None
 _executor_broken = False
 # _executorが"spawn"コンテキストで作られている（＝_suppress_main_reexec()で
